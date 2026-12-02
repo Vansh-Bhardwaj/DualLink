@@ -9,6 +9,7 @@ All notable DualLink changes are recorded here. Versions follow semantic version
 - Updates the interface framework to its 2 December revision (about 1,650 changes: paint, scrolling, focus, accessibility and Windows window fixes), the notification-area icon library to 0.27, and the other crates to their latest compatible releases. The Windows API crates stay on the version the framework and the packet driver library use, so only one copy is built.
 - The installer is about 25 MB smaller and no longer installs the Visual C++ runtime: the app and the service now carry the C runtime inside them.
 - Removes the DualLink 4 app, its tests and build script, and the ProxiFyre and .NET files from the repository. CI and the candidate build now build only DualLink 5, CodeQL scans the Rust code, Dependabot watches the Rust crates, and the tag check reads the version from `Cargo.toml`.
+- The service reuses a copy of Windows' connection table for half a second when looking up which program owns a connection it already lists, so checking many running connections at once costs one read of the table instead of one each. New connections are always looked up afresh.
 
 ## 5.0.0 - 2026-11-17
 

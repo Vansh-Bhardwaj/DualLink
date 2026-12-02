@@ -16,6 +16,9 @@ use windows::core::PWSTR;
 /// A process id can be handed to a new program once the old one exits, so paths are only
 /// trusted briefly.
 const PATH_TTL: Duration = Duration::from_secs(20);
+/// How long a copy of a connection table answers for ports it already lists. A port it does
+/// not list is always looked up afresh, since a connection just opened is in no older copy.
+const TABLE_TTL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Table {
@@ -28,20 +31,26 @@ pub enum Table {
 #[derive(Default)]
 pub struct Processes {
     paths: HashMap<u32, (Option<String>, Instant)>,
+    /// The latest copy of each connection table and when it was read.
+    tables: HashMap<Table, (Vec<u32>, Instant)>,
 }
 
 impl Processes {
-    /// The process that owns `port` right now. Reads the whole table each time, because a
-    /// port that was just opened is by definition not in any older copy.
-    pub fn owner(&self, table: Table, port: u16) -> Option<u32> {
+    /// The process that owns `port` right now. A recent copy of the table answers for ports
+    /// it lists, so looking at many running connections at once reads the table once;
+    /// anything else reads it again.
+    pub fn owner(&mut self, table: Table, port: u16) -> Option<u32> {
+        let now = Instant::now();
+        if let Some((rows, read)) = self.tables.get(&table)
+            && now.duration_since(*read) < TABLE_TTL
+            && let Some(pid) = lookup(table, rows, port)
+        {
+            return Some(pid);
+        }
         let rows = read_table(table)?;
-        let pid = match table {
-            Table::Tcp4 => find(&rows, |r: &MIB_TCPROW_OWNER_PID| (r.dwLocalPort, r.dwOwningPid), port),
-            Table::Tcp6 => find(&rows, |r: &MIB_TCP6ROW_OWNER_PID| (r.dwLocalPort, r.dwOwningPid), port),
-            Table::Udp4 => find(&rows, |r: &MIB_UDPROW_OWNER_PID| (r.dwLocalPort, r.dwOwningPid), port),
-            Table::Udp6 => find(&rows, |r: &MIB_UDP6ROW_OWNER_PID| (r.dwLocalPort, r.dwOwningPid), port),
-        };
-        pid.filter(|&pid| pid != 0)
+        let pid = lookup(table, &rows, port);
+        self.tables.insert(table, (rows, now));
+        pid
     }
 
     /// The program's full path, lower-cased.
@@ -57,6 +66,17 @@ impl Processes {
         self.paths.insert(pid, (path.clone(), now));
         path
     }
+}
+
+/// The owner of `port` in one copy of a table. Rows left by closed connections have no owner.
+fn lookup(table: Table, rows: &[u32], port: u16) -> Option<u32> {
+    let pid = match table {
+        Table::Tcp4 => find(rows, |r: &MIB_TCPROW_OWNER_PID| (r.dwLocalPort, r.dwOwningPid), port),
+        Table::Tcp6 => find(rows, |r: &MIB_TCP6ROW_OWNER_PID| (r.dwLocalPort, r.dwOwningPid), port),
+        Table::Udp4 => find(rows, |r: &MIB_UDPROW_OWNER_PID| (r.dwLocalPort, r.dwOwningPid), port),
+        Table::Udp6 => find(rows, |r: &MIB_UDP6ROW_OWNER_PID| (r.dwLocalPort, r.dwOwningPid), port),
+    };
+    pid.filter(|&pid| pid != 0)
 }
 
 /// The tables start with a `u32` row count followed by the rows.
@@ -144,6 +164,10 @@ mod tests {
         assert_eq!(processes.owner(Table::Udp4, udp.local_addr().unwrap().port()), Some(me));
         let tcp6 = TcpListener::bind("[::1]:0").unwrap();
         assert_eq!(processes.owner(Table::Tcp6, tcp6.local_addr().unwrap().port()), Some(me));
+
+        // A port opened after the table was copied is still found.
+        let later = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert_eq!(processes.owner(Table::Tcp4, later.local_addr().unwrap().port()), Some(me));
 
         let path = processes.path(me, Instant::now()).unwrap();
         let exe = std::env::current_exe().unwrap().to_string_lossy().to_lowercase();
