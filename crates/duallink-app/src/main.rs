@@ -26,7 +26,13 @@ fn main() {
                 ui.connect(wake);
             }
         }),
-        poll: Some(|ui, _clock, _tx| ui.absorb()),
+        poll: Some(|ui, _clock, _tx| {
+            let changed = ui.absorb();
+            if changed {
+                tray::refresh(ui);
+            }
+            changed
+        }),
         ..rune::AppSpec::new("DualLink", (1000.0, 660.0), Ui::default, view::view)
     };
     let headless = std::env::args().any(|a| a.starts_with("--snap") || a.starts_with("--tree") || a.starts_with("--script"));
@@ -49,8 +55,10 @@ fn main() {
     if background {
         app = app.windowless();
     }
-    // The icon lives as long as the app; it is made on this thread, which runs the window's loop.
-    let _tray = if headless { None } else { tray::install(app.handle()) };
+    // The icon lives as long as this thread, which runs the window's loop.
+    if !headless {
+        tray::install(app.handle());
+    }
     app.run();
 }
 /// `DualLink.exe --status | --on | --off` talks to the service from a terminal, for support.

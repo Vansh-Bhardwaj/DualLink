@@ -41,7 +41,7 @@ What else is new:
 - **Browsers combine too.** Browsers often use QUIC and IPv6, which can't be spread across links. DualLink can steer them back to connections it can combine; both options are in Settings.
 - **Smarter sharing.** Smart mode keeps sign-ins on one address but spreads a download that opens many connections to one server across every link. In a test with eight parallel downloads from one server over Ethernet and a phone hotspot, it finished in 6.1 seconds instead of 10.0 on Ethernet alone.
 - **A window you can read at a glance.** Each connection is a line in its own colour running into the combined speed, drawn by the graphics card: a line grows thicker and brighter, and its packets travel faster, the more it carries. Below it, one bar shows how the traffic is split, a chart shows the last minute (point at it to read any second), and a row of counts shows what this session has moved.
-- **Native-feeling.** DualLink draws its own title bar, keeps Windows snap and resize, follows light and dark mode, fits windows down to 640 × 480, and stays in the notification area when closed.
+- **Native-feeling.** DualLink draws its own title bar, keeps Windows snap and resize, follows light and dark mode, fits windows down to 640 × 480, and stays in the notification area when closed. Right-click its icon to see the combined speed, switch combining on or off, change how traffic is spread, or switch a connection on or off.
 
 ## How it works
 
