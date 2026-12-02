@@ -62,6 +62,8 @@ pub struct Ui {
     pub history: VecDeque<Vec<(String, f32)>>,
     pub peak: f32,
     pub expanded: Option<String>,
+    /// Where the pointer is over the last-minute chart, as a fraction of its width.
+    pub hover: Option<f32>,
     /// Names and icons of programs, by lower-cased full path.
     pub apps: HashMap<String, AppInfo>,
     /// Programs with a window on screen, as lower-cased full paths, in the order found.
@@ -101,6 +103,7 @@ impl Default for Ui {
             history: VecDeque::new(),
             peak: 0.0,
             expanded: None,
+            hover: None,
             apps: HashMap::new(),
             open_now: Vec::new(),
             flow: crate::flow::Flow::default(),

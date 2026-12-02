@@ -105,11 +105,19 @@ pub fn theme(dark: bool, scale: f32) -> Theme {
 }
 
 impl Theme {
-    /// One colour per connection, by its place in the list, spaced round the colour wheel
-    /// at equal lightness so no connection looks more important than another.
+    /// One colour per connection, by its place in the list.
+    ///
+    /// Amber and cyan come first: they have always stood for the first two connections. The
+    /// order is checked, in each mode against its own surface, so that every neighbouring pair
+    /// stays apart for colour-blind readers and every colour holds 3:1 against the panel.
+    /// Equal lightness round the colour wheel does not: cyan and violet become one colour for
+    /// many readers.
     pub fn link(&self, index: usize) -> Color {
-        // Amber and cyan come first: they have always stood for the first two connections.
-        const HUES: [f32; 8] = [80.0, 220.0, 305.0, 160.0, 30.0, 270.0, 125.0, 355.0];
-        rune::oklch(if self.dark { 0.8 } else { 0.62 }, 0.15, HUES[index % HUES.len()])
+        hex(if self.dark { LINKS_DARK } else { LINKS_LIGHT }[index % LINKS_DARK.len()])
     }
 }
+
+/// The connection colours on a dark surface, in order. The notification-area menu uses these.
+pub const LINKS_DARK: [&str; 8] = ["#d38e22", "#05abd7", "#e24d8b", "#0aac23", "#9887ef", "#eb6263", "#338ced", "#9a9f30"];
+/// The same colours darkened to hold contrast on a light surface.
+const LINKS_LIGHT: [&str; 8] = ["#b97500", "#008dbe", "#d6337a", "#008a17", "#6a4ce2", "#ec4647", "#257de0", "#7a7f00"];

@@ -40,7 +40,7 @@ What else is new:
 - **System-wide.** Combine everything on the PC and list the few programs to leave alone, or combine only the programs you choose. Each choice keeps its own list, and programs show with their real icons and names.
 - **Browsers combine too.** Browsers often use QUIC and IPv6, which can't be spread across links. DualLink can steer them back to connections it can combine; both options are in Settings.
 - **Smarter sharing.** Smart mode keeps sign-ins on one address but spreads a download that opens many connections to one server across every link. In a test with eight parallel downloads from one server over Ethernet and a phone hotspot, it finished in 6.1 seconds instead of 10.0 on Ethernet alone.
-- **A window you can read at a glance.** Each connection is a thin line in its own colour running into one line that ends at the combined speed, with pulses travelling along each line while it carries traffic. Cards show each connection's speed, its share of the traffic and how quickly it answers.
+- **A window you can read at a glance.** Each connection is a line in its own colour running into the combined speed, drawn by the graphics card: a line grows thicker and brighter, and its packets travel faster, the more it carries. Below it, one bar shows how the traffic is split, a chart shows the last minute (point at it to read any second), and a row of counts shows what this session has moved.
 - **Native-feeling.** DualLink draws its own title bar, keeps Windows snap and resize, follows light and dark mode, fits windows down to 640 × 480, and stays in the notification area when closed.
 
 ## How it works
@@ -63,7 +63,7 @@ Each connection can have its own share, speed limit and place in the list.
 
 1. Connect at least two internet connections with separate lines, for example Ethernet and a phone.
 2. Open DualLink and switch **Combining** on at the bottom of the sidebar.
-3. Watch the overview: busier connections pulse faster, and the number on the right is the combined speed.
+3. Watch the overview: busier connections glow brighter and their packets move faster, and the number on the right is the combined speed.
 4. In **Programs**, choose **Everything** or **Only chosen**, and add programs from the ones open on screen or with **Browse**.
 5. Click a connection to change its share or limit, or to stop using it.
 

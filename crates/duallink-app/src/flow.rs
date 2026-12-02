@@ -1,77 +1,103 @@
-//! The pulses that travel along each connection's line in the picture.
+//! What moves in the picture: how strongly each connection's line is lit, and where its
+//! packets are.
 //!
-//! Each pulse is a short bright stretch of a line, moved by changing which part of the line
-//! draws. A thread steps them about 60 times a second and hands the positions to the
-//! renderer directly, so the window's layout never rebuilds for the motion.
+//! A thread steps both about 60 times a second and hands them to the picture's shader
+//! directly, so the window's layout never rebuilds for the motion. Each line's level eases
+//! towards the connection's measured speed rather than jumping once a second. Values are only
+//! written when they change, so with nothing flowing the window can rest.
 
-use duallink_core::MAX_LINKS;
 use rune::Live;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Pulses on each line, evenly spaced.
-pub const PULSES: usize = 2;
-/// How much of a line one pulse lights up.
-pub const LENGTH: f32 = 0.12;
+/// How many connections the picture draws; the shader takes their values four to a slot.
+pub const SHOWN: usize = 8;
+/// How quickly a line's level follows its speed: most of the way in about a third of a second.
+const EASE: f32 = 6.0;
 
 #[derive(Clone)]
 pub struct Flow {
-    /// The lit stretch of each pulse, as [start, end] fractions of its line:
-    /// `pulses[link * PULSES + n]`.
-    pub pulses: Vec<Live<[f32; 2]>>,
-    /// Trips along the line per second for each link, by its place on screen; 0 stops it.
-    rates: Arc<Mutex<[f32; MAX_LINKS]>>,
+    /// Each connection's speed as a fraction of the session's busiest moment, eased.
+    pub levels: [Live<[f32; 4]>; 2],
+    /// How far each connection's packets have travelled, in trips along the line, 0 to 1.
+    pub phases: [Live<[f32; 4]>; 2],
+    targets: Arc<Mutex<[f32; SHOWN]>>,
+    moving: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
 }
 
 impl Default for Flow {
     fn default() -> Self {
         Flow {
-            pulses: (0..MAX_LINKS * PULSES).map(|_| Live::new([0.0, 0.0])).collect(),
-            rates: Arc::new(Mutex::new([0.0; MAX_LINKS])),
+            levels: [Live::new([0.0; 4]), Live::new([0.0; 4])],
+            phases: [Live::new([0.0; 4]), Live::new([0.0; 4])],
+            targets: Arc::new(Mutex::new([0.0; SHOWN])),
+            moving: Arc::new(AtomicBool::new(false)),
             running: Arc::new(AtomicBool::new(false)),
         }
     }
 }
 
-impl Flow {
-    /// How fast each line's pulses should travel, from each link's speed. A link carrying
-    /// more moves its pulses faster; a link carrying nothing shows none.
-    pub fn set_speeds(&self, speeds: &[f32], fastest: f32, moving: bool) {
-        let mut rates = self.rates.lock().unwrap();
-        for (index, rate) in rates.iter_mut().enumerate() {
-            let speed = speeds.get(index).copied().unwrap_or(0.0);
-            *rate = if moving && speed > 0.05 { 0.22 + 0.9 * (speed / fastest.max(speed)).sqrt() } else { 0.0 };
+/// Trips along the line per second at a level: a busier connection's packets travel faster.
+fn rate(level: f32) -> f32 {
+    if level < 0.01 { 0.0 } else { 0.18 + 0.7 * level }
+}
+
+/// One step of the motion: levels ease towards their targets and, while `moving`, packets
+/// advance. Returns whether anything changed.
+fn step(levels: &mut [f32; SHOWN], phases: &mut [f32; SHOWN], targets: &[f32; SHOWN], moving: bool, dt: f32) -> bool {
+    let mut changed = false;
+    let pull = 1.0 - (-EASE * dt).exp();
+    for i in 0..SHOWN {
+        let before = levels[i];
+        levels[i] += (targets[i] - levels[i]) * pull;
+        if (levels[i] - targets[i]).abs() < 0.002 {
+            levels[i] = targets[i];
+        }
+        changed |= levels[i] != before;
+        let advance = if moving { rate(levels[i]) * dt } else { 0.0 };
+        if advance > 0.0 {
+            phases[i] = (phases[i] + advance).fract();
+            changed = true;
         }
     }
+    changed
+}
 
-    /// Starts the thread that moves the pulses. Calling it again does nothing.
+impl Flow {
+    /// Sets where each connection's line should settle: its speed as a fraction of the
+    /// session's busiest moment, in the order shown. `moving` is false while combining is off
+    /// or Windows asks for less motion; packets then hold still.
+    pub fn set_levels(&self, levels: &[f32], moving: bool) {
+        let mut targets = self.targets.lock().unwrap();
+        for (index, target) in targets.iter_mut().enumerate() {
+            *target = levels.get(index).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        }
+        self.moving.store(moving, Ordering::Relaxed);
+    }
+
+    /// Starts the thread that moves the picture. Calling it again does nothing.
     pub fn start(&self) {
         if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
         let flow = self.clone();
         std::thread::spawn(move || {
-            let mut phases = [0.0f32; MAX_LINKS];
+            let (mut levels, mut phases) = ([0.0f32; SHOWN], [0.0f32; SHOWN]);
             let mut last = Instant::now();
             loop {
                 std::thread::sleep(Duration::from_millis(16));
                 let now = Instant::now();
-                let elapsed = now.duration_since(last).as_secs_f32().min(0.1);
+                let dt = now.duration_since(last).as_secs_f32().min(0.1);
                 last = now;
-                let rates = *flow.rates.lock().unwrap();
-                for (link, rate) in rates.iter().enumerate() {
-                    if *rate <= 0.0 {
-                        for n in 0..PULSES {
-                            flow.pulses[link * PULSES + n].set([0.0, 0.0]);
-                        }
-                        continue;
-                    }
-                    phases[link] = (phases[link] + elapsed * rate) % 1.0;
-                    for n in 0..PULSES {
-                        let start = (phases[link] + n as f32 / PULSES as f32) % 1.0;
-                        flow.pulses[link * PULSES + n].set(lit(start));
+                let targets = *flow.targets.lock().unwrap();
+                let moving = flow.moving.load(Ordering::Relaxed);
+                if step(&mut levels, &mut phases, &targets, moving, dt) {
+                    for half in 0..2 {
+                        let at = half * 4;
+                        flow.levels[half].set([levels[at], levels[at + 1], levels[at + 2], levels[at + 3]]);
+                        flow.phases[half].set([phases[at], phases[at + 1], phases[at + 2], phases[at + 3]]);
                     }
                 }
             }
@@ -79,33 +105,40 @@ impl Flow {
     }
 }
 
-/// The stretch a pulse lights when its head is at `start`. It grows in at the start of the
-/// line and shrinks away at the end rather than jumping.
-fn lit(start: f32) -> [f32; 2] {
-    let head = start * (1.0 + LENGTH);
-    [(head - LENGTH).max(0.0), head.min(1.0)]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn a_pulse_enters_and_leaves_smoothly() {
-        assert_eq!(lit(0.0), [0.0, 0.0]);
-        let [a, b] = lit(0.5);
-        assert!((b - a - LENGTH).abs() < 1e-6, "full length mid-line");
-        assert_eq!(lit(1.0)[1], 1.0);
-        assert!((lit(1.0)[0] - 1.0).abs() < 1e-6, "gone at the end");
+    fn levels_ease_towards_the_speed_and_settle() {
+        let (mut levels, mut phases) = ([0.0; SHOWN], [0.0; SHOWN]);
+        let mut targets = [0.0; SHOWN];
+        targets[0] = 0.8;
+        step(&mut levels, &mut phases, &targets, true, 0.016);
+        assert!(levels[0] > 0.0 && levels[0] < 0.2, "eases, doesn't jump: {}", levels[0]);
+        for _ in 0..120 {
+            step(&mut levels, &mut phases, &targets, true, 0.016);
+        }
+        assert_eq!(levels[0], 0.8);
     }
 
     #[test]
-    fn busier_links_move_faster_and_idle_ones_stop() {
-        let flow = Flow::default();
-        flow.set_speeds(&[80.0, 20.0, 0.0], 80.0, true);
-        let rates = *flow.rates.lock().unwrap();
-        assert!(rates[0] > rates[1] && rates[1] > 0.0 && rates[2] == 0.0);
-        flow.set_speeds(&[80.0], 80.0, false);
-        assert_eq!(flow.rates.lock().unwrap()[0], 0.0);
+    fn busier_packets_travel_faster_and_idle_ones_stay() {
+        let (mut levels, mut phases) = ([0.0; SHOWN], [0.0; SHOWN]);
+        levels[0] = 0.9;
+        levels[1] = 0.2;
+        let targets = levels;
+        step(&mut levels, &mut phases, &targets, true, 0.05);
+        assert!(phases[0] > phases[1] && phases[1] > 0.0 && phases[2] == 0.0);
+    }
+
+    #[test]
+    fn nothing_changes_at_rest_so_the_window_can_idle() {
+        let (mut levels, mut phases) = ([0.0; SHOWN], [0.0; SHOWN]);
+        assert!(!step(&mut levels, &mut phases, &[0.0; SHOWN], true, 0.016));
+        let mut lit = [0.0; SHOWN];
+        lit[0] = 0.5;
+        levels = lit;
+        assert!(!step(&mut levels, &mut phases, &lit, false, 0.016), "still when motion is off");
     }
 }

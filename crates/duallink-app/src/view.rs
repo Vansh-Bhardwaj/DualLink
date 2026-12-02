@@ -2,15 +2,21 @@
 //!
 //! DualLink draws its own title bar. Below it, a sidebar holds the pages and the connections,
 //! and narrows to icons in a small window; the main panel is raised beside it. The overview
-//! shows each connection as a thin line in its own colour running into one line that ends at
-//! the combined speed, with pulses travelling along each line while it carries traffic.
+//! shows each connection as a line in its own colour running into the combined speed, drawn by
+//! a GPU shader: a line's thickness, glow and packets all follow how much it carries. Below
+//! that, the split of the traffic, the last minute, and this session's counts.
 
 use crate::prefs::{Appearance, autostart};
 use crate::state::{HISTORY, Page, Speed, Ui, step_cap};
 use crate::theme::{Theme, theme};
 use duallink_core::{Config, EngineState, LinkInfo, LinkKind, LinkStatus, Mode, Scope, Status};
 use rune::tok::{TextStyle, motion, type_};
-use rune::{Align, Color, Cx, El, FileDialogOptions, LineCap, Path, ScrollSpec, Shape, Tx, canvas, col, el, row, text};
+use crate::flow::SHOWN;
+use rune::{
+    Align, Color, Cx, El, ElementShader, FileDialogOptions, LineCap, Path, ScrollSpec, Shape, ShaderSpec, Tx, canvas, col, el, row,
+    text,
+};
+use std::sync::LazyLock;
 use rune_kit::{ScrollBar, ScrollBarStyle};
 
 const MODES: [(Mode, &str); 3] = [(Mode::Smart, "Smart"), (Mode::Balanced, "Even"), (Mode::Backup, "Backup")];
@@ -27,9 +33,13 @@ const PICTURE: f32 = 196.0;
 const W: f32 = 400.0;
 /// Where the lines meet, as a share of the width.
 const JOIN: f32 = 0.62;
+/// Height of the last-minute chart's plot.
+const CHART: f32 = 96.0;
+/// The picture's shader, compiled once.
+static PICTURE_SHADER: LazyLock<ShaderSpec> = LazyLock::new(|| ShaderSpec::new(include_str!("picture.wgsl")));
 const RELEASES: &str = "https://github.com/Vansh-Bhardwaj/DualLink/releases";
 
-fn mbps(value: f32) -> String {
+pub(crate) fn mbps(value: f32) -> String {
     if value >= 100.0 { format!("{value:.0}") } else { format!("{value:.1}") }
 }
 
@@ -365,7 +375,7 @@ fn sidebar(s: &Ui, t: &Theme, fit: Fit) -> El {
     bar.child(master(s, t, fit.compact))
 }
 
-fn link_title(info: &LinkInfo) -> String {
+pub(crate) fn link_title(info: &LinkInfo) -> String {
     match info.kind {
         LinkKind::UsbTether => "Phone (USB)".into(),
         _ => info.name.clone(),
@@ -602,11 +612,11 @@ fn notice(s: &Ui, t: &Theme, fit: Fit) -> Option<El> {
 
 fn overview(s: &Ui, t: &Theme, fit: Fit) -> El {
     let links = s.ordered();
-    let mut page = col().key("overview").gap(20.0).child(picture(s, t, &links, fit.narrow));
+    let mut page = col().key("overview").gap(22.0).child(picture(s, t, &links, fit.narrow));
     if !links.is_empty() {
-        page = page.child(link_cards(s, t, &links));
+        page = page.child(split(s, t, &links));
     }
-    page = page.child(totals(s, t));
+    page = page.child(history(s, t)).child(stats(s, t));
     if let Some(card) = link_settings(s, t) {
         page = page.child(card);
     } else if fit.compact && links.is_empty() {
@@ -620,132 +630,116 @@ fn overview(s: &Ui, t: &Theme, fit: Fit) -> El {
     page
 }
 
-/// Each connection as a card: its speed, its share of the traffic, and how quickly it answers.
-/// Pressing one opens its settings.
-fn link_cards(s: &Ui, t: &Theme, links: &[&LinkStatus]) -> El {
+/// How the traffic is split: one bar, each connection's part as long as its share, and under
+/// it each connection's speed, share and response time. Pressing one opens its settings.
+fn split(s: &Ui, t: &Theme, links: &[&LinkStatus]) -> El {
     let on = s.state() == EngineState::On;
-    let speeds: Vec<f32> = links.iter().map(|l| s.speeds.get(&l.info.id).map_or(0.0, |v| v.down)).collect();
+    let speeds: Vec<f32> =
+        links.iter().map(|l| if on { s.speeds.get(&l.info.id).map_or(0.0, |v| v.down) } else { 0.0 }).collect();
     let total: f32 = speeds.iter().sum();
-    let mut cards = row().key("cards").w_full().gap(12.0).flex_wrap();
+    let mut bar = row().key("bar").w_full().h(6.0).gap(2.0).a11y_hidden();
+    if total > 0.05 {
+        for (index, link) in links.iter().enumerate() {
+            if speeds[index] > 0.05 {
+                bar = bar.child(
+                    el().key(format!("part-{}", link.info.id))
+                        .w(0.0)
+                        .grow(speeds[index] / total)
+                        .h(6.0)
+                        .radius(3.0)
+                        .fill(link_color(s, t, link, index))
+                        .motion(motion::SNAPPY),
+                );
+            }
+        }
+    } else {
+        bar = bar.child(el().key("idle").w_full().h(6.0).radius(3.0).fill(t.track));
+    }
+
+    let mut legend = row().key("legend").w_full().gap(4.0).flex_wrap();
     for (index, link) in links.iter().enumerate() {
         let id = link.info.id.clone();
-        let enabled = s.config.choice(&id).enabled;
-        let color = link_color(s, t, link, index);
-        let share = if on && total > 0.05 { speeds[index] / total } else { 0.0 };
-        let state = if !enabled {
-            "Not used"
-        } else if !link.healthy {
-            "Not responding"
-        } else if on {
-            "In use"
-        } else {
-            "Ready"
-        };
-        let mut facts = Vec::new();
-        if on && total > 0.05 {
-            facts.push(format!("{:.0}% of traffic", share * 100.0));
-        }
-        if let Some(ms) = link.latency_ms {
-            facts.push(format!("{ms:.0} ms"));
-        }
-        if !link_title(&link.info).eq_ignore_ascii_case(link.info.kind.label()) && link.info.kind != LinkKind::UsbTether {
-            facts.push(link.info.kind.label().to_string());
-        }
         let open = s.expanded.as_deref() == Some(id.as_str());
-        cards = cards.child(
-            col()
-                .key(format!("card-{id}"))
-                .grow(1.0)
-                .min_w(200.0)
-                .padding(14.0)
-                .gap(10.0)
-                .radius(12.0)
-                .fill(t.card)
-                .border(t.hair, if open { color.alpha(0.6) } else { t.card_border })
+        let mut facts = Vec::new();
+        if total > 0.05 {
+            facts.push(format!("{:.0}%", speeds[index] / total * 100.0));
+        }
+        // Its kind is already its name's place; only add what the name doesn't say.
+        let detail = link_detail(s, link);
+        if detail != link.info.kind.label() {
+            facts.push(detail);
+        }
+        legend = legend.child(
+            row()
+                .key(format!("entry-{id}"))
+                .gap(8.0)
+                .center_y()
+                .px(8.0)
+                .py(6.0)
+                .radius(8.0)
+                .fill(if open { t.selected } else { Color::TRANSPARENT })
                 .hover(t.hover)
                 .press(t.press)
                 .focusable(true)
                 .role("button")
-                .label(format!("{}, {} megabits per second. Settings", link_title(&link.info), mbps(speeds[index])))
+                .expanded(open)
+                .label(format!(
+                    "{}, {} megabits per second, {}. Settings",
+                    link_title(&link.info),
+                    mbps(speeds[index]),
+                    facts.join(", ")
+                ))
                 .on_press(move |s: &mut Ui| {
                     s.expanded = if s.expanded.as_deref() == Some(id.as_str()) { None } else { Some(id.clone()) };
                 })
+                .child(el().key("dot").size(7.0, 7.0).radius(2.0).fill(link_color(s, t, link, index)).a11y_hidden())
+                .child(text(link_title(&link.info)).key("name").font(t.ty.body).color(t.ink_soft).a11y_hidden())
                 .child(
-                    row()
-                        .key("top")
-                        .gap(8.0)
-                        .center_y()
-                        .child(el().key("dot").size(8.0, 8.0).radius(4.0).fill(color).shadow(0.0, 6.0, color.alpha(0.5)).a11y_hidden())
-                        .child(text(link_title(&link.info)).key("name").font(t.ty.body_medium).color(t.ink).grow(1.0).min_w(0.0).truncate())
-                        .child(text(state).key("state").font(t.ty.small).color(if on && enabled && link.healthy { color } else { t.ink_faint })),
-                )
-                .child(
-                    row()
+                    text(mbps(speeds[index]))
                         .key("speed")
-                        .gap(6.0)
-                        .items_end()
-                        .child(text(mbps(speeds[index])).key("value").font(TextStyle { size: 26.0, line_height: 28.0, ..t.ty.figure }).color(t.ink))
-                        .child(text("Mbps").key("unit").font(t.ty.small).color(t.ink_soft).pb(3.0)),
+                        .font(TextStyle { size: 15.0, ..t.ty.figure })
+                        .color(t.ink)
+                        .a11y_hidden(),
                 )
-                .child(
-                    el().key("bar")
-                        .w_full()
-                        .h(4.0)
-                        .radius(2.0)
-                        .fill(t.track)
-                        .child(el().key("share").w_frac(share.max(0.0)).h(4.0).radius(2.0).fill(color).motion(motion::SNAPPY)),
-                )
-                .child(text(facts.join("  ·  ")).key("facts").font(t.ty.small).color(t.ink_faint).truncate()),
+                .child(text(facts.join("  ·  ")).key("facts").font(t.ty.small).color(t.ink_faint).a11y_hidden()),
         );
     }
-    cards
+    col().key("split").w_full().gap(6.0).child(bar).child(legend)
 }
 
-/// A few numbers for this session, each in its own tile.
-fn totals(s: &Ui, t: &Theme) -> El {
-    let links = s.ordered();
-    // Totals for this session of combining; with combining off there is none.
+/// What this session has done. Each is a count, not an estimate.
+fn stats(s: &Ui, t: &Theme) -> El {
     let on = s.state() == EngineState::On;
+    let links = s.ordered();
+    let status = s.status.as_ref().filter(|_| s.offline.is_none() && on);
     let down: u64 = if on { links.iter().map(|l| l.downloaded).sum() } else { 0 };
     let up: u64 = if on { links.iter().map(|l| l.uploaded).sum() } else { 0 };
-    let open = s.status.as_ref().filter(|_| s.offline.is_none()).map_or(0, |status| status.active_connections);
-    let fastest = links
-        .iter()
-        .enumerate()
-        .max_by(|a, b| {
-            let speed = |l: &LinkStatus| s.speeds.get(&l.info.id).map_or(0.0, |v| v.down);
-            speed(a.1).total_cmp(&speed(b.1))
-        })
-        .filter(|(_, l)| s.speeds.get(&l.info.id).is_some_and(|v| v.down > 0.05));
-    let tile = |key: &str, label: &str, value: String, dot: Option<Color>| {
-        let mut figure = row().key("figure").gap(8.0).center_y();
-        if let Some(color) = dot {
-            figure = figure.child(el().key("dot").size(8.0, 8.0).radius(4.0).fill(color).a11y_hidden());
-        }
+    let open = status.map_or(0, |status| status.active_connections);
+    let moved = status.map_or(0, |status| status.moved_connections);
+    let stat = |key: &str, label: &str, value: String| {
         col()
             .key(key.to_string())
+            .w(0.0)
             .grow(1.0)
-            .min_w(140.0)
-            .padding(14.0)
-            .gap(6.0)
-            .radius(12.0)
-            .fill(t.card)
-            .border(t.hair, t.card_border)
+            .gap(4.0)
             .child(text(label.to_string()).key("label").font(t.ty.small).color(t.ink_soft))
-            .child(figure.child(text(value).key("value").font(TextStyle { size: 18.0, ..t.ty.figure }).color(t.ink).truncate()))
+            .child(text(value).key("value").font(TextStyle { size: 19.0, line_height: 24.0, ..t.ty.figure }).color(t.ink).truncate())
     };
-    row()
-        .key("totals")
-        .w_full()
-        .gap(12.0)
-        .flex_wrap()
-        .child(tile("down", "Downloaded", bytes(down), None))
-        .child(tile("up", "Uploaded", bytes(up), None))
-        .child(tile("open", "Open now", open.to_string(), None))
-        .child(match fastest {
-            Some((index, link)) => tile("fastest", "Busiest", link_title(&link.info), Some(t.link(index))),
-            None => tile("fastest", "Busiest", "—".into(), None),
-        })
+    let rule = |key: &str| el().key(key.to_string()).w(t.hair).h(34.0).fill(t.separator).a11y_hidden();
+    col().key("stats").w_full().gap(14.0).child(el().key("rule").w_full().h(t.hair).fill(t.separator).a11y_hidden()).child(
+        row()
+            .key("counts")
+            .w_full()
+            .gap(16.0)
+            .center_y()
+            .child(stat("down", "Downloaded", bytes(down)))
+            .child(rule("rule-1"))
+            .child(stat("up", "Uploaded", bytes(up)))
+            .child(rule("rule-2"))
+            .child(stat("open", "Open now", open.to_string()))
+            .child(rule("rule-3"))
+            .child(stat("moved", "Moved over", moved.to_string())),
+    )
 }
 
 /// The lines and the combined speed.
@@ -765,73 +759,66 @@ fn picture(s: &Ui, t: &Theme, links: &[&LinkStatus], narrow: bool) -> El {
     } else {
         row().key("flow").w_full().h(PICTURE).center_y().gap(16.0).child(streams(s, t, links)).child(readout.w(200.0).items_end())
     };
-    col().key("picture").w_full().gap(6.0).child(flow).child(canvas(minute(s, t)).key("minute").w_full().h(40.0).a11y_hidden())
+    col().key("picture").w_full().child(flow)
 }
 
-/// A connection's line: from its place on the left, curving into the meeting point. With
-/// `onward` it carries on to the right edge, which is the way its pulses travel.
-fn line(index: usize, count: usize, onward: bool) -> Path {
+/// A connection's line: from its place on the left, curving into the meeting point.
+fn line(index: usize, count: usize) -> Path {
     let lane = PICTURE / count as f32;
     let (from, mid) = (lane * (index as f32 + 0.5), PICTURE / 2.0);
     let join = W * JOIN;
-    let path = Path::new().move_to([6.0, from]).cubic_to([join * 0.55, from], [join * 0.45, mid], [join, mid]);
-    if onward { path.line_to([W, mid]) } else { path }
+    Path::new().move_to([6.0, from]).cubic_to([join * 0.55, from], [join * 0.45, mid], [join, mid]).line_to([W, mid])
 }
 
-/// The lines. Pulses travel along each one while it carries traffic, faster the busier it is.
+/// The lines, drawn by the picture's shader from each connection's speed. The plain lines
+/// inside are what shows if the GPU can't run it.
 fn streams(s: &Ui, t: &Theme, links: &[&LinkStatus]) -> El {
     let flowing = s.state() == EngineState::On;
     let speeds: Vec<f32> = links
         .iter()
-        .map(|l| if s.config.choice(&l.info.id).enabled { s.speeds.get(&l.info.id).map_or(0.0, |v| v.down) } else { 0.0 })
+        .map(|l| {
+            let enabled = s.config.choice(&l.info.id).enabled;
+            if flowing && enabled { s.speeds.get(&l.info.id).map_or(0.0, |v| v.down) } else { 0.0 }
+        })
         .collect();
-    let total: f32 = speeds.iter().sum();
-    let moving = flowing && total > 0.05;
-    s.flow.set_speeds(&speeds, speeds.iter().copied().fold(0.0, f32::max), moving && !t.still);
+    // One scale for the whole session, so lines can be compared over time: the busiest
+    // moment so far fills a line.
+    let scale = s.peak.max(10.0);
+    let levels: Vec<f32> = speeds.iter().map(|v| (v / scale).min(1.0)).collect();
+    s.flow.set_levels(&levels, flowing && !t.still);
+
+    let shown = links.len().min(SHOWN);
+    let mut shader = ElementShader::new(&*PICTURE_SHADER).uniform_vec4([
+        shown as f32,
+        if t.dark { 1.0 } else { 0.0 },
+        if flowing { 1.0 } else { 0.0 },
+        JOIN,
+    ]);
+    for index in 0..SHOWN {
+        let color = links.get(index).map_or(Color::TRANSPARENT, |link| link_color(s, t, link, index));
+        shader = shader.uniform_color(color);
+    }
+    shader = shader
+        .live_vec4(&s.flow.levels[0])
+        .live_vec4(&s.flow.levels[1])
+        .live_vec4(&s.flow.phases[0])
+        .live_vec4(&s.flow.phases[1]);
 
     let mut base = Shape::new();
     let count = links.len().max(1);
-    let mid = PICTURE / 2.0;
     for (index, link) in links.iter().enumerate() {
-        let enabled = s.config.choice(&link.info.id).enabled;
-        let share = if total > 0.05 { speeds[index] / total } else { 0.0 };
-        // Mixed into the panel rather than see-through: a see-through stroke shows its joints.
-        let color = if !enabled {
-            t.ink.mix(t.panel, 0.9)
-        } else {
-            t.link(index).mix(t.panel, if flowing { 0.65 - 0.45 * share } else { 0.75 })
-        };
-        base = base.stroke_path(&line(index, count, false), 1.25 + 1.5 * share, LineCap::Round, color);
-        base = base.fill(circle([6.0, PICTURE / count as f32 * (index as f32 + 0.5)], 3.5), link_color(s, t, link, index));
+        let color = link_color(s, t, link, index);
+        base = base.stroke_path(&line(index, count), 1.5, LineCap::Round, color.mix(t.panel, 0.4));
+        base = base.fill(circle([6.0, PICTURE / count as f32 * (index as f32 + 0.5)], 3.5), color);
     }
-    if !links.is_empty() {
-        let out = if moving { t.ink.mix(t.panel, 0.45) } else { t.ink.mix(t.panel, 0.82) };
-        base = base.line([W * JOIN, mid], [W, mid], if moving { 2.0 } else { 1.25 }, LineCap::Round, out);
-        base = base.fill(circle([W * JOIN, mid], 3.2), if moving { t.accent } else { t.ink_faint });
-    }
-
-    let mut layer = el().key("streams").grow(1.0).w_full().min_w(60.0).h(PICTURE).a11y_hidden().child(
-        canvas(base.view_box(W, PICTURE)).key("lines").absolute(0.0, 0.0).w_full().h_full(),
-    );
-    if moving {
-        for (index, link) in links.iter().enumerate().take(duallink_core::MAX_LINKS) {
-            if speeds[index] <= 0.05 {
-                continue;
-            }
-            let pulse = Shape::new().stroke_path(&line(index, count, true), 2.5, LineCap::Round, t.link(index));
-            for n in 0..crate::flow::PULSES {
-                layer = layer.child(
-                    canvas(pulse.clone().view_box(W, PICTURE))
-                        .key(format!("pulse-{}-{n}", link.info.id))
-                        .absolute(0.0, 0.0)
-                        .w_full()
-                        .h_full()
-                        .live_trim(&s.flow.pulses[index * crate::flow::PULSES + n]),
-                );
-            }
-        }
-    }
-    layer
+    el().key("streams")
+        .grow(1.0)
+        .w_full()
+        .min_w(60.0)
+        .h(PICTURE)
+        .a11y_hidden()
+        .child(canvas(base.view_box(W, PICTURE)).key("lines").absolute(0.0, 0.0).w_full().h_full())
+        .shader(shader)
 }
 
 fn circle(centre: [f32; 2], radius: f32) -> Vec<[f32; 2]> {
@@ -843,34 +830,135 @@ fn circle(centre: [f32; 2], radius: f32) -> Vec<[f32; 2]> {
         .collect()
 }
 
-/// The last minute of speed: one thin line per connection, stacked.
-fn minute(s: &Ui, t: &Theme) -> Shape {
-    const MW: f32 = 900.0;
-    const H: f32 = 32.0;
-    let mut shape = Shape::new();
-    let ids: Vec<&str> = s.ordered().iter().map(|l| l.info.id.as_str()).collect();
-    if s.history.len() >= 2 && !ids.is_empty() {
-        let highest = s.history.iter().map(|sample| sample.iter().map(|(_, v)| *v).sum::<f32>()).fold(1.0f32, f32::max) * 1.15;
-        let step = MW / (HISTORY - 1) as f32;
-        let start = HISTORY - s.history.len();
-        let x = |i: usize| (start + i) as f32 * step;
-        let y = |value: f32| H - 1.0 - (value / highest) * (H - 4.0);
-        let mut below = vec![0.0f32; s.history.len()];
-        for (index, id) in ids.iter().enumerate() {
-            let above: Vec<f32> = s
-                .history
-                .iter()
-                .zip(&below)
-                .map(|(sample, base)| base + sample.iter().find(|(link, _)| link == id).map_or(0.0, |(_, v)| *v))
-                .collect();
-            let edge: Vec<[f32; 2]> = above.iter().enumerate().map(|(i, v)| [x(i), y(*v)]).collect();
-            shape = shape.stroke(edge, 1.25, t.link(index).mix(t.panel, 0.55));
+/// The smallest of 1, 2, 2.5 and 5 times a power of ten that is at least `raw`: a gridline
+/// step people can read.
+fn nice_step(raw: f32) -> f32 {
+    let magnitude = 10f32.powf(raw.max(1e-3).log10().floor());
+    [1.0, 2.0, 2.5, 5.0, 10.0].into_iter().map(|m| m * magnitude).find(|step| *step >= raw).unwrap_or(10.0 * magnitude)
+}
+
+/// The last minute: each connection's speed stacked in the picture's order and colours, on
+/// gridlines labelled in Mbps. Pointing at it reads out that second.
+fn history(s: &Ui, t: &Theme) -> El {
+    let links = s.ordered();
+    let names: Vec<String> = links.iter().map(|l| link_title(&l.info)).collect();
+    let colors: Vec<Color> = links.iter().enumerate().map(|(i, l)| link_color(s, t, l, i)).collect();
+    let samples: Vec<Vec<f32>> = s
+        .history
+        .iter()
+        .map(|sample| {
+            links.iter().map(|l| sample.iter().find(|(id, _)| *id == l.info.id).map_or(0.0, |(_, v)| *v)).collect()
+        })
+        .collect();
+    let highest = samples.iter().map(|v| v.iter().sum::<f32>()).fold(0.0f32, f32::max);
+    let step = nice_step(highest.max(10.0) * 1.1 / 3.0);
+    let top = step * 3.0;
+    let first = HISTORY - samples.len();
+    let hovered = s
+        .hover
+        .filter(|_| samples.len() >= 2)
+        .map(|f| ((f * (HISTORY - 1) as f32).round() as usize).max(first) - first);
+    let y_at = move |v: f32, h: f32| h - 1.0 - v / top * (h - 2.0);
+
+    let (plotted, plot_colors) = (samples.clone(), colors.clone());
+    let (panel, grid, hair, cross) = (t.panel, t.separator, t.hair, t.ink_faint);
+    let plot = el().key("plot").absolute(0.0, 0.0).w_full().h(CHART).a11y_hidden().shape_with(move |[w, h], _| {
+        let x = |i: usize| (first + i) as f32 / (HISTORY - 1) as f32 * w;
+        let mut shape = Shape::new();
+        for k in 0..=3 {
+            let gy = y_at(step * k as f32, h);
+            shape = shape.line([0.0, gy], [w, gy], hair, LineCap::Butt, grid);
+        }
+        if plotted.len() < 2 {
+            return shape;
+        }
+        let mut below = vec![0.0f32; plotted.len()];
+        for (index, color) in plot_colors.iter().enumerate() {
+            let above: Vec<f32> = plotted.iter().zip(&below).map(|(sample, base)| base + sample[index]).collect();
+            let edge: Vec<[f32; 2]> = above.iter().enumerate().map(|(i, v)| [x(i), y_at(*v, h)]).collect();
+            let mut area = edge.clone();
+            area.extend(below.iter().enumerate().rev().map(|(i, v)| [x(i), y_at(*v, h)]));
+            shape = shape.fill_path(&Path::new().polygon(area), color.mix(panel, 0.82));
+            shape = shape.stroke(edge, 1.5, *color);
             below = above;
         }
-    } else {
-        shape = shape.line([0.0, H - 1.0], [MW, H - 1.0], 1.0, LineCap::Butt, t.separator);
+        if let Some(i) = hovered {
+            let hx = x(i);
+            shape = shape.line([hx, 0.0], [hx, h], hair, LineCap::Butt, cross);
+            let mut stacked = 0.0;
+            for (index, color) in plot_colors.iter().enumerate() {
+                stacked += plotted[i][index];
+                shape = shape.fill(circle([hx, y_at(stacked, h)], 4.5), panel).fill(circle([hx, y_at(stacked, h)], 3.0), *color);
+            }
+        }
+        shape
+    });
+
+    let label = |v: f32| if step >= 1.0 { format!("{v:.0}") } else { format!("{v:.1}") };
+    let mut chart = el()
+        .key("chart")
+        .w_full()
+        .h(CHART)
+        .label("Download speed over the last minute".to_string())
+        .on_pointer_move_local(|s: &mut Ui, p, _| {
+            let f = (p.x / p.w.max(1.0)).clamp(0.0, 1.0);
+            if s.hover != Some(f) {
+                s.hover = Some(f);
+            }
+        })
+        .on_hover_change(|s: &mut Ui, inside, _| {
+            if !inside {
+                s.hover = None;
+            }
+        })
+        .child(plot);
+    for k in 1..=3 {
+        let v = step * k as f32;
+        chart = chart.child(
+            text(label(v)).key(format!("tick-{k}")).absolute(2.0, y_at(v, CHART) - 15.0).font(t.ty.small).color(t.ink_faint).a11y_hidden(),
+        );
     }
-    shape.view_box(MW, H)
+    if let Some(i) = hovered {
+        let ago = samples.len() - 1 - i;
+        let when = if ago == 0 { "Now".to_string() } else { format!("{ago} s ago") };
+        let sum: f32 = samples[i].iter().sum();
+        let line = |key: String, left: El, value: String| {
+            row().key(key).w_full().gap(16.0).center_y().child(left.grow(1.0)).child(text(value).key("value").font(t.ty.figure).color(t.ink))
+        };
+        let mut readout = col()
+            .key("readout")
+            .gap(4.0)
+            .px(10.0)
+            .py(8.0)
+            .radius(8.0)
+            .fill(t.card)
+            .border(t.hair, t.card_border)
+            .live_region(rune::LiveRegion::Polite)
+            .child(line("when".into(), text(when).key("label").font(t.ty.small).color(t.ink_soft), format!("{} Mbps", mbps(sum))));
+        for (index, name) in names.iter().enumerate() {
+            let left = row()
+                .key("name")
+                .gap(6.0)
+                .center_y()
+                .child(el().key("dot").size(7.0, 7.0).radius(2.0).fill(colors[index]).a11y_hidden())
+                .child(text(name.clone()).key("label").font(t.ty.small).color(t.ink_soft));
+            readout = readout.child(line(format!("link-{index}"), left, mbps(samples[i][index])));
+        }
+        // Kept clear of the pointer: on the right while it is on the left half, and back.
+        let right_side = s.hover.unwrap_or(0.0) < 0.5;
+        chart = chart.child(if right_side {
+            readout.pin(None, Some(0.0), Some(0.0), None)
+        } else {
+            readout.pin(Some(36.0), Some(0.0), None, None)
+        });
+    }
+    let axis = row()
+        .key("axis")
+        .w_full()
+        .a11y_hidden()
+        .child(text("60 s ago").key("start").font(t.ty.small).color(t.ink_faint).grow(1.0))
+        .child(text("now").key("end").font(t.ty.small).color(t.ink_faint));
+    col().key("history").w_full().gap(6.0).child(chart).child(axis)
 }
 
 /// The settings of the connection picked in the sidebar.
