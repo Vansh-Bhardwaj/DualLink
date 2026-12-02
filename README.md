@@ -53,7 +53,7 @@ Downloads that were already running when you switched on don't need pausing. Dua
 
 | Sharing | What it does |
 |---|---|
-| **Smart** | Picks the connection that is free and quick, and keeps each website on one connection so sign-ins stay put, until a download opens several connections at once. |
+| **Smart** | Picks the connection that is free and quick, and keeps each website on one connection so sign-ins stay put, until a download opens several connections at once. During a big upload or download it adds connections where they get the most speed that way, so a phone hotspot with a slow upload still helps downloads without slowing uploads. |
 | **Even** | Shares new connections in turn, following each connection's share. |
 | **Backup** | Uses the first connection; the others step in only if it drops. |
 

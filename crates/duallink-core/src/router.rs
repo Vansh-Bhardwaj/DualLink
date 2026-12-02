@@ -2,6 +2,12 @@
 //!
 //! A connection stays on the link it was opened on for its whole life. Combining comes from
 //! spreading many connections over the links, so one connection is never faster than one link.
+//!
+//! In Smart mode the router also measures, a second at a time, how fast each link carries
+//! data each way and how many connections are busy on it, and whether each destination is
+//! mostly sending or mostly receiving. A new connection to a destination in the middle of a
+//! heavy transfer goes where a new connection should get the most: a phone hotspot that
+//! downloads well but uploads slowly still takes its part of a download, but not of an upload.
 
 use crate::limiter::Limiter;
 use crate::model::{LinkInfo, LinkStatus, Mode};
@@ -59,40 +65,129 @@ pub trait PortWatcher: Send + Sync {
 /// stays on one address.
 const SPREAD_FROM: u32 = 2;
 
-/// Connections open or opening to each destination.
-type OpenCounts = Arc<Mutex<HashMap<SocketAddrV4, u32>>>;
+/// Which way bytes go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    Down = 0,
+    Up = 1,
+}
 
-/// One connection's place in [OpenCounts]; dropping it gives the place up.
+/// A connection counts as busy on its link for a second in which it carried this much one way.
+const BUSY_BYTES: u64 = 64 * 1024;
+/// A destination is in a heavy transfer while its connections move this much a second one way.
+const HEAVY_BYTES_PER_SEC: f32 = 256.0 * 1024.0;
+/// A link's measured pace is forgotten after this long without a busy connection.
+const FORGET: Duration = Duration::from_secs(60);
+/// Measurements over a longer gap than this say nothing about a link's pace.
+const LONGEST_WINDOW: f32 = 2.5;
+/// Paces within this factor of each other count as the same, so the usual choice decides.
+const PACE_STEP: f32 = 1.5;
+
+/// The traffic to one destination: how many connections are open to it and which way its
+/// bytes have been going.
+#[derive(Default)]
+struct Flow {
+    open: AtomicU32,
+    moved: [AtomicU64; 2],
+    window: Mutex<FlowWindow>,
+}
+
+struct FlowWindow {
+    at: Instant,
+    from: [u64; 2],
+    /// Bytes a second each way over the last full window.
+    rate: [f32; 2],
+}
+
+impl Default for FlowWindow {
+    fn default() -> Self {
+        FlowWindow { at: Instant::now(), from: [0; 2], rate: [0.0; 2] }
+    }
+}
+
+impl Flow {
+    fn roll(&self, window: &mut FlowWindow, now: Instant) {
+        let secs = now.duration_since(window.at).as_secs_f32();
+        if secs < 1.0 {
+            return;
+        }
+        for way in 0..2 {
+            let total = self.moved[way].load(Ordering::Relaxed);
+            window.rate[way] = total.saturating_sub(window.from[way]) as f32 / secs;
+            window.from[way] = total;
+        }
+        window.at = now;
+    }
+
+    /// Which way a heavy transfer to this destination is going, if one is.
+    fn heavy(&self, now: Instant) -> Option<Way> {
+        let mut window = self.window.lock().unwrap();
+        self.roll(&mut window, now);
+        let secs = now.duration_since(window.at).as_secs_f32();
+        let rate = |way: usize| {
+            let current = self.moved[way].load(Ordering::Relaxed).saturating_sub(window.from[way]) as f32 / secs.max(0.25);
+            window.rate[way].max(current)
+        };
+        let (down, up) = (rate(Way::Down as usize), rate(Way::Up as usize));
+        match down.max(up) {
+            most if most < HEAVY_BYTES_PER_SEC => None,
+            _ if up > down => Some(Way::Up),
+            _ => Some(Way::Down),
+        }
+    }
+}
+
+/// Traffic to each destination with connections open, or that carried some lately.
+type Flows = Arc<Mutex<HashMap<SocketAddrV4, Arc<Flow>>>>;
+/// Past this many destinations, ones with nothing open and no recent traffic are dropped.
+const MOST_FLOWS: usize = 512;
+
+/// One connection's place in [Flows]; dropping it gives the place up.
 struct OpenGuard {
-    counts: OpenCounts,
-    destination: SocketAddrV4,
+    flow: Arc<Flow>,
 }
 
 impl OpenGuard {
     /// Counts one more connection to destination and says how many were already open.
-    fn new(counts: &OpenCounts, destination: SocketAddrV4) -> (OpenGuard, u32) {
-        let mut map = counts.lock().unwrap();
-        let entry = map.entry(destination).or_insert(0);
-        let before = *entry;
-        *entry += 1;
-        (OpenGuard { counts: counts.clone(), destination }, before)
+    fn new(flows: &Flows, destination: SocketAddrV4) -> (OpenGuard, u32) {
+        let mut map = flows.lock().unwrap();
+        if map.len() >= MOST_FLOWS && !map.contains_key(&destination) {
+            let now = Instant::now();
+            map.retain(|_, flow| {
+                flow.open.load(Ordering::Relaxed) > 0 || flow.window.lock().unwrap().at + Duration::from_secs(30) > now
+            });
+        }
+        let flow = map.entry(destination).or_default().clone();
+        let before = flow.open.fetch_add(1, Ordering::Relaxed);
+        (OpenGuard { flow }, before)
     }
 }
 
 impl Drop for OpenGuard {
     fn drop(&mut self) {
-        let mut map = self.counts.lock().unwrap();
-        if let Some(count) = map.get_mut(&self.destination) {
-            *count -= 1;
-            if *count == 0 {
-                map.remove(&self.destination);
-            }
-        }
+        self.flow.open.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
+/// How a link has been carrying traffic one way.
+#[derive(Clone, Copy, Debug, Default)]
+struct Pace {
+    /// Mbps the link carried this way, smoothed over the seconds it had busy connections.
+    mbps: f32,
+    /// Connections busy this way in the last second.
+    busy: u32,
+    /// When it last had a busy connection this way.
+    seen: Option<Instant>,
+}
+
+struct Meter {
+    at: Instant,
+    from: [u64; 2],
+    pace: [Pace; 2],
+}
+
 pub struct Router {
-    open: OpenCounts,
+    open: Flows,
     options: RouterOptions,
     watcher: Option<Arc<dyn PortWatcher>>,
     state: Mutex<State>,
@@ -121,6 +216,13 @@ struct Link {
     latency_ms: Mutex<Option<f32>>,
     downloaded: AtomicU64,
     uploaded: AtomicU64,
+    /// Bytes each way since the link was first used; never reset, for measuring its pace.
+    moved: [AtomicU64; 2],
+    /// Counts the link's one-second windows, so each connection knows when a new one starts.
+    window: AtomicU64,
+    /// Connections that became busy each way in the current window.
+    busy_now: [AtomicU32; 2],
+    meter: Mutex<Meter>,
 }
 
 impl Link {
@@ -137,7 +239,49 @@ impl Link {
             latency_ms: Mutex::new(None),
             downloaded: AtomicU64::new(0),
             uploaded: AtomicU64::new(0),
+            moved: Default::default(),
+            window: AtomicU64::new(0),
+            busy_now: Default::default(),
+            meter: Mutex::new(Meter { at: Instant::now(), from: [0; 2], pace: [Pace::default(); 2] }),
         }
+    }
+
+    /// Closes the current one-second window once a second has passed: notes how fast the link
+    /// carried each way and how many connections were busy.
+    fn roll(&self, meter: &mut Meter, now: Instant) {
+        let secs = now.duration_since(meter.at).as_secs_f32();
+        if secs < 1.0 {
+            return;
+        }
+        for way in 0..2 {
+            let total = self.moved[way].load(Ordering::Relaxed);
+            let bytes = total.saturating_sub(meter.from[way]);
+            meter.from[way] = total;
+            let busy = self.busy_now[way].swap(0, Ordering::Relaxed);
+            let pace = &mut meter.pace[way];
+            let fair = secs <= LONGEST_WINDOW;
+            if busy > 0 && fair {
+                let mbps = bytes as f32 * 8.0 / 1_000_000.0 / secs;
+                pace.mbps = if pace.seen.is_some() { (pace.mbps + mbps) / 2.0 } else { mbps };
+                pace.seen = Some(now);
+            }
+            pace.busy = if fair { busy } else { 0 };
+            if pace.seen.is_some_and(|seen| now.duration_since(seen) > FORGET) {
+                *pace = Pace::default();
+            }
+        }
+        meter.at = now;
+        self.window.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// About how many Mbps one more connection would get on this link going `way`: what it
+    /// carries shared among its busy connections and the new one. `None` until it has been
+    /// measured busy that way.
+    fn expected(&self, way: Way, now: Instant) -> Option<f32> {
+        let mut meter = self.meter.lock().unwrap();
+        self.roll(&mut meter, now);
+        let pace = meter.pace[way as usize];
+        pace.seen.map(|_| pace.mbps / (pace.busy + 1) as f32)
     }
 
     fn route(&self) -> Route {
@@ -212,7 +356,11 @@ pub struct Lease {
     link: Arc<Link>,
     port: u16,
     watcher: Option<Arc<dyn PortWatcher>>,
-    _open: OpenGuard,
+    open: OpenGuard,
+    /// The link window this connection last carried bytes in, each way.
+    window: [AtomicU64; 2],
+    /// Bytes it has carried each way in that window.
+    in_window: [AtomicU64; 2],
 }
 
 impl Lease {
@@ -226,10 +374,35 @@ impl Lease {
 
     pub fn downloaded(&self, bytes: usize) {
         self.link.downloaded.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.carried(Way::Down, bytes as u64);
     }
 
     pub fn uploaded(&self, bytes: usize) {
         self.link.uploaded.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.carried(Way::Up, bytes as u64);
+    }
+
+    /// Counts bytes towards the link's and the destination's pace. Cheap enough for every
+    /// read: a few atomic adds, and the windows are closed by whoever finds them due.
+    fn carried(&self, way: Way, bytes: u64) {
+        let w = way as usize;
+        self.link.moved[w].fetch_add(bytes, Ordering::Relaxed);
+        self.open.flow.moved[w].fetch_add(bytes, Ordering::Relaxed);
+        let window = self.link.window.load(Ordering::Relaxed);
+        if self.window[w].swap(window, Ordering::Relaxed) != window {
+            self.in_window[w].store(0, Ordering::Relaxed);
+        }
+        let before = self.in_window[w].fetch_add(bytes, Ordering::Relaxed);
+        if before < BUSY_BYTES && before + bytes >= BUSY_BYTES {
+            self.link.busy_now[w].fetch_add(1, Ordering::Relaxed);
+        }
+        let now = Instant::now();
+        if let Ok(mut meter) = self.link.meter.try_lock() {
+            self.link.roll(&mut meter, now);
+        }
+        if let Ok(mut flow) = self.open.flow.window.try_lock() {
+            self.open.flow.roll(&mut flow, now);
+        }
     }
 }
 
@@ -332,13 +505,14 @@ impl Router {
     /// Opens a connection to `destination` on the best link, trying the others if it fails.
     pub async fn connect(&self, destination: SocketAddrV4) -> io::Result<(TcpStream, Lease)> {
         let (open, already) = OpenGuard::new(&self.open, destination);
+        let heavy = open.flow.heavy(Instant::now());
         let mut open = Some(open);
         let mut last = None;
         // Links can be replaced between choosing and reserving; choose once more if every
         // candidate had just been switched off.
         for _ in 0..2 {
             let mut reserved_any = false;
-            for link in self.candidates(destination, already) {
+            for link in self.candidates(destination, already, heavy) {
                 if !link.reserve() {
                     continue;
                 }
@@ -348,8 +522,16 @@ impl Router {
                     Ok((stream, port)) => {
                         link.succeeded(started.elapsed());
                         self.remember(destination, &link);
-                        let _open = open.take().expect("taken only on success");
-                        return Ok((stream, Lease { link, port, watcher: self.watcher.clone(), _open }));
+                        let open = open.take().expect("taken only on success");
+                        let lease = Lease {
+                            link,
+                            port,
+                            watcher: self.watcher.clone(),
+                            open,
+                            window: [AtomicU64::new(u64::MAX), AtomicU64::new(u64::MAX)],
+                            in_window: Default::default(),
+                        };
+                        return Ok((stream, lease));
                     }
                     Err(error) => {
                         link.release();
@@ -393,8 +575,8 @@ impl Router {
     }
 
     /// The links to try, best first. `already` is how many connections to `destination` are
-    /// open or opening besides this one.
-    fn candidates(&self, destination: SocketAddrV4, already: u32) -> Vec<Arc<Link>> {
+    /// open or opening besides this one, and `heavy` which way a heavy transfer to it is going.
+    fn candidates(&self, destination: SocketAddrV4, already: u32, heavy: Option<Way>) -> Vec<Arc<Link>> {
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
         let (mut pool, mut resting): (Vec<_>, Vec<_>) = state.active.iter().cloned().partition(|l| l.healthy(now));
@@ -415,9 +597,28 @@ impl Router {
             Mode::Smart => {
                 // While warming up, connections opened one after another (a sign-in) stay on
                 // the first link, but a download that opens several at once to one server is
-                // spread straight away. A download moved over just after switching on is one.
+                // spread straight away. A download moved over just after switching on is one,
+                // and so is anything joining a heavy transfer.
                 let warming = now.duration_since(state.started) < self.options.warmup;
-                if !warming || already >= SPREAD_FROM {
+                if let Some(way) = heavy {
+                    let start = turn % pool.len();
+                    pool.rotate_left(start);
+                    pool.sort_by(|a, b| a.score().total_cmp(&b.score()));
+                    // A heavy transfer isn't a sign-in, so it isn't kept on its link: it goes
+                    // where a new connection should get the most. A link not yet measured that
+                    // way is tried first; it is how its pace gets measured.
+                    let mut ranked: Vec<(i32, Arc<Link>)> = pool
+                        .drain(..)
+                        .map(|link| {
+                            let rank = link
+                                .expected(way, now)
+                                .map_or(i32::MIN, |mbps| -(mbps.max(0.01).ln() / PACE_STEP.ln()).floor() as i32);
+                            (rank, link)
+                        })
+                        .collect();
+                    ranked.sort_by_key(|(rank, _)| *rank);
+                    pool = ranked.into_iter().map(|(_, link)| link).collect();
+                } else if !warming || already >= SPREAD_FROM {
                     let start = turn % pool.len();
                     pool.rotate_left(start);
                     pool.sort_by(|a, b| a.score().total_cmp(&b.score()));
@@ -648,7 +849,7 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(source_of(&router, server).await, first);
         }
-        assert!(router.open.lock().unwrap().is_empty(), "every count was given back");
+        assert!(router.open.lock().unwrap().values().all(|f| f.open.load(Ordering::Relaxed) == 0), "every count was given back");
     }
 
     #[tokio::test]
@@ -717,6 +918,66 @@ mod tests {
         assert_eq!(*seen.0.lock().unwrap(), [(port, true)]);
         drop(lease);
         assert_eq!(*seen.0.lock().unwrap(), [(port, true), (port, false)]);
+    }
+
+    /// Makes `link` look as if, over the last second, it carried `(Mbps, busy connections)`
+    /// down and up.
+    fn measured(link: &Link, down: (f32, u32), up: (f32, u32), now: Instant) {
+        let mut meter = link.meter.lock().unwrap();
+        meter.at = now - Duration::from_secs(1);
+        for (way, (mbps, busy)) in [down, up].into_iter().enumerate() {
+            link.moved[way].fetch_add((mbps * 1_000_000.0 / 8.0) as u64, Ordering::Relaxed);
+            link.busy_now[way].store(busy, Ordering::Relaxed);
+        }
+        link.roll(&mut meter, now);
+    }
+
+    #[tokio::test]
+    async fn a_heavy_upload_goes_where_a_new_connection_gets_the_most() {
+        let router = Router::new(options(), None);
+        router.set_routes(vec![route("hotspot", [127, 0, 0, 1], 1), route("wired", [127, 0, 0, 2], 1)], Mode::Smart);
+        let (hotspot, wired) = {
+            let state = router.state.lock().unwrap();
+            (state.active[0].clone(), state.active[1].clone())
+        };
+        let server = SocketAddrV4::new(Ipv4Addr::new(93, 184, 216, 34), 8080);
+        let now = Instant::now();
+        // The hotspot downloads well but uploads slowly; the wired link hasn't uploaded yet.
+        measured(&hotspot, (170.0, 10), (10.0, 4), now);
+        measured(&wired, (210.0, 12), (0.0, 0), now);
+        let first = |heavy| router.candidates(server, 3, heavy)[0].id.clone();
+        assert_eq!(first(Some(Way::Up)), "wired", "a link not yet measured uploading is tried");
+        measured(&wired, (210.0, 12), (45.0, 2), now);
+        for _ in 0..4 {
+            assert_eq!(first(Some(Way::Up)), "wired", "15 Mbps a connection beats 2");
+        }
+        // Downloads still use both: about 15 Mbps a connection on each is the same pace.
+        let firsts: std::collections::HashSet<_> = (0..4).map(|_| first(Some(Way::Down))).collect();
+        assert_eq!(firsts.len(), 2, "{firsts:?}");
+    }
+
+    #[tokio::test]
+    async fn a_destination_is_heavy_only_while_it_moves_a_lot() {
+        let flow = Flow::default();
+        let start = flow.window.lock().unwrap().at;
+        assert_eq!(flow.heavy(start), None);
+        flow.moved[Way::Up as usize].fetch_add(4_000_000, Ordering::Relaxed);
+        flow.moved[Way::Down as usize].fetch_add(40_000, Ordering::Relaxed);
+        assert_eq!(flow.heavy(start + Duration::from_secs(1)), Some(Way::Up));
+        assert_eq!(flow.heavy(start + Duration::from_secs(3)), None, "quiet since");
+    }
+
+    #[tokio::test]
+    async fn a_busy_connection_is_counted_once_a_window() {
+        let server = echo_source().await;
+        let router = Router::new(options(), None);
+        router.set_routes(vec![route("a", [127, 0, 0, 1], 1)], Mode::Smart);
+        let (_stream, lease) = router.connect(server).await.unwrap();
+        for _ in 0..4 {
+            lease.uploaded(BUSY_BYTES as usize);
+        }
+        assert_eq!(lease.link.busy_now[Way::Up as usize].load(Ordering::Relaxed), 1);
+        assert_eq!(lease.link.busy_now[Way::Down as usize].load(Ordering::Relaxed), 0);
     }
 
     #[test]
