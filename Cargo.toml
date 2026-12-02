@@ -26,8 +26,12 @@ panic = "abort"
 # own copies of these crates, and Cargo does not inherit patches from a dependency, so they
 # are repeated here. Keep every revision below identical to the one in crates/duallink-app.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "3468f3a3b6c690336a94a8a57e66a149c2a422dc" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "3468f3a3b6c690336a94a8a57e66a149c2a422dc" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "3468f3a3b6c690336a94a8a57e66a149c2a422dc" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "3468f3a3b6c690336a94a8a57e66a149c2a422dc" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "3468f3a3b6c690336a94a8a57e66a149c2a422dc" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "a3a375c81847042d1310409d5a563c3176d23728" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "a3a375c81847042d1310409d5a563c3176d23728" }

@@ -17,7 +17,7 @@ pub fn install(app: AppHandle<Ui>) -> Option<TrayIcon> {
     let (open_id, toggle_id, quit_id) = (open.id().clone(), toggle.id().clone(), quit.id().clone());
 
     let on_menu = app.clone();
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
         if event.id == open_id {
             on_menu.open();
         } else if event.id == toggle_id {
@@ -28,7 +28,7 @@ pub fn install(app: AppHandle<Ui>) -> Option<TrayIcon> {
         } else if event.id == quit_id {
             on_menu.quit();
         }
-    }));
+    })));
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
         if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
             app.open();

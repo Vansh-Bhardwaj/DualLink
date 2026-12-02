@@ -6,6 +6,7 @@ All notable DualLink changes are recorded here. Versions follow semantic version
 
 - Downloads that were already running when combining switched on are combined without pausing them. DualLink reads how fast each running connection is receiving, and ends the busy ones once, as a dropped connection would end, so their programs reconnect through DualLink. Quiet connections are left alone, a server's connections are only moved once every two minutes, and IPv6 downloads are only moved when Prefer IPv4 is on. The same happens when a program is added or a connection joins. **Move downloads already running** in Settings switches it off; Activity counts the downloads moved.
 - Smart sharing spreads a download that opens several connections at once even in the first 15 seconds after switching on. Before, everything opened in that time stayed on the first connection, so a download resumed right after switching on was never combined.
+- Updates the interface framework to its 2 December revision (about 1,650 changes: paint, scrolling, focus, accessibility and Windows window fixes), the notification-area icon library to 0.27, and the other crates to their latest compatible releases. The Windows API crates stay on the version the framework and the packet driver library use, so only one copy is built.
 
 ## 5.0.0 - 2026-11-17
 
