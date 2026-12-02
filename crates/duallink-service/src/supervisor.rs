@@ -32,6 +32,8 @@ struct Inner {
     problem: Option<String>,
     retry_at: Option<Instant>,
     links: Vec<LinkInfo>,
+    /// How many moved downloads the log has mentioned.
+    moved_logged: u64,
 }
 
 impl Supervisor {
@@ -50,6 +52,7 @@ impl Supervisor {
                 problem: None,
                 retry_at: None,
                 links: Vec::new(),
+                moved_logged: 0,
             }),
             changed: Notify::new(),
             started: Instant::now(),
@@ -141,6 +144,8 @@ impl Supervisor {
                     self.router.begin_session();
                     self.shared.routed.store(0, std::sync::atomic::Ordering::Relaxed);
                     self.shared.bypassed.store(0, std::sync::atomic::Ordering::Relaxed);
+                    self.shared.moved.store(0, std::sync::atomic::Ordering::Relaxed);
+                    inner.moved_logged = 0;
                     inner.engine = Some(engine);
                     inner.problem = None;
                     inner.retry_at = None;
@@ -156,6 +161,14 @@ impl Supervisor {
             }
         }
         inner.state = EngineState::On;
+
+        let moved = self.shared.moved.load(std::sync::atomic::Ordering::Relaxed);
+        if moved > inner.moved_logged {
+            let count = moved - inner.moved_logged;
+            let noun = if count == 1 { "download that was already running" } else { "downloads that were already running" };
+            log(&format!("Moved {count} {noun}; the programs reconnected through DualLink."));
+            inner.moved_logged = moved;
+        }
     }
 
     pub fn status(&self) -> Status {
@@ -194,6 +207,7 @@ impl Supervisor {
             active_connections: self.router.active_connections(),
             routed_connections: self.shared.routed.load(Relaxed),
             bypassed_connections: self.shared.bypassed.load(Relaxed),
+            moved_connections: self.shared.moved.load(Relaxed),
             uptime_ms: self.started.elapsed().as_millis() as u64,
         }
     }

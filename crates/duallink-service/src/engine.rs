@@ -6,8 +6,9 @@
 //! is left pointing at a listener that is no longer there.
 
 use crate::procs::{self, Processes, Table};
+use duallink_core::handover::{Action, Handover};
 use duallink_core::nat::{Nat, Verdict};
-use duallink_core::packet::{self, UDP};
+use duallink_core::packet::{self, ACK, FIN, RST, TCP, UDP};
 use duallink_core::router::{PortWatcher, is_local};
 use duallink_core::{Config, Scope};
 use ndisapi::{
@@ -18,6 +19,7 @@ use ndisapi::{
     TransportLayerFilterUnion,
 };
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -43,18 +45,23 @@ pub struct Policy {
     /// Upper-cased adapter GUIDs of the links in use. Other adapters (a VPN, a virtual
     /// switch) are never touched, so their traffic keeps going where it was sent.
     pub adapters: Vec<String>,
+    /// Whether downloads that were running before DualLink could carry them are moved over.
+    /// Only worth doing with two links or more.
+    pub move_running: bool,
 }
 
 impl Policy {
     pub fn new(config: &Config, adapters: impl IntoIterator<Item = String>) -> Self {
         let lower = |list: &[String]| list.iter().map(|a| a.trim().to_lowercase()).collect();
+        let adapters: Vec<String> = adapters.into_iter().map(|a| a.to_uppercase()).collect();
         Policy {
             scope: config.scope,
             apps: lower(&config.apps),
             excluded: lower(&config.excluded),
             steer_quic: config.steer_quic,
             prefer_ipv4: config.prefer_ipv4,
-            adapters: adapters.into_iter().map(|a| a.to_uppercase()).collect(),
+            move_running: config.move_running && adapters.len() >= 2,
+            adapters,
         }
     }
 
@@ -78,6 +85,8 @@ pub struct Shared {
     policy: Mutex<Arc<Policy>>,
     pub routed: AtomicU64,
     pub bypassed: AtomicU64,
+    /// Running downloads ended so they reconnect through DualLink.
+    pub moved: AtomicU64,
 }
 
 impl Shared {
@@ -88,6 +97,7 @@ impl Shared {
             policy: Mutex::new(Arc::new(Policy::default())),
             routed: AtomicU64::new(0),
             bypassed: AtomicU64::new(0),
+            moved: AtomicU64::new(0),
         }
     }
 
@@ -100,6 +110,10 @@ impl Shared {
 
     fn policy(&self) -> Arc<Policy> {
         self.policy.lock().unwrap().clone()
+    }
+
+    fn is_own_port(&self, port: u16) -> bool {
+        self.own_ports.lock().unwrap().contains(&port)
     }
 }
 
@@ -193,6 +207,7 @@ fn run(shared: Arc<Shared>, stop: HANDLE, ready: mpsc::Sender<Result<(), String>
     let mut bound: Vec<Bound> = Vec::new();
     let mut processes = Processes::default();
     let mut udp_verdicts: HashMap<(Table, u16), (bool, Instant)> = HashMap::new();
+    let mut handover = Handover::new();
     let mut buffer = IntermediateBuffer::default();
     let mut policy = shared.policy();
     let mut reconciled: Option<Instant> = None;
@@ -203,9 +218,14 @@ fn run(shared: Arc<Shared>, stop: HANDLE, ready: mpsc::Sender<Result<(), String>
         let latest = shared.policy();
         let policy_changed = !Arc::ptr_eq(&latest, &policy);
         policy = latest;
+        if policy_changed {
+            // A program just added, or a link just joined, may cover downloads already running.
+            handover.reconsider();
+        }
         if policy_changed || reconciled.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(2)) {
             reconcile(&driver, event, &policy, &mut bound, log);
             shared.nat.lock().unwrap().sweep(now);
+            handover.sweep(now);
             udp_verdicts.retain(|_, (_, at)| now.duration_since(*at) < UDP_VERDICT_TTL);
             reconciled = Some(now);
         }
@@ -226,7 +246,8 @@ fn run(shared: Arc<Shared>, stop: HANDLE, ready: mpsc::Sender<Result<(), String>
                     break;
                 }
                 let now = Instant::now();
-                let verdict = handle(&shared, &policy, &mut processes, &mut udp_verdicts, &mut buffer, own_pid, now);
+                let mut state = PacketState { processes: &mut processes, udp_verdicts: &mut udp_verdicts, handover: &mut handover };
+                let verdict = handle(&shared, &policy, &mut state, &mut buffer, own_pid, now);
                 let mut send = EthRequest::new(adapter.handle);
                 send.set_packet(&buffer);
                 let _ = match verdict {
@@ -248,16 +269,23 @@ fn run(shared: Arc<Shared>, stop: HANDLE, ready: mpsc::Sender<Result<(), String>
     log("Packet engine stopped; adapters are back to normal.");
 }
 
+/// What the engine thread keeps between packets.
+struct PacketState<'a> {
+    processes: &'a mut Processes,
+    udp_verdicts: &'a mut HashMap<(Table, u16), (bool, Instant)>,
+    handover: &'a mut Handover,
+}
+
 /// Decides one outgoing packet, rewriting the buffer when it is turned around.
 fn handle(
     shared: &Shared,
     policy: &Policy,
-    processes: &mut Processes,
-    udp_verdicts: &mut HashMap<(Table, u16), (bool, Instant)>,
+    state: &mut PacketState,
     buffer: &mut IntermediateBuffer,
     own_pid: u32,
     now: Instant,
 ) -> Verdict {
+    let PacketState { processes, udp_verdicts, handover } = state;
     if buffer.get_device_flags() != DirectionFlags::PACKET_FLAG_ON_SEND {
         return Verdict::Pass;
     }
@@ -276,7 +304,7 @@ fn handle(
         if v4.is_tcp() {
             let verdict = shared.nat.lock().unwrap().outgoing(frame, &v4, now, |v4| {
                 // The service's own connections, made for connections it took over, aren't counted.
-                if shared.own_ports.lock().unwrap().contains(&v4.source.port()) {
+                if shared.is_own_port(v4.source.port()) {
                     return false;
                 }
                 let take = !is_local(*v4.destination.ip()) && covers(Table::Tcp4, v4.source.port());
@@ -284,7 +312,35 @@ fn handle(
                 counter.fetch_add(1, Ordering::Relaxed);
                 take
             });
-            return verdict;
+            if verdict != Verdict::Pass || !policy.move_running {
+                return verdict;
+            }
+            // A connection DualLink is not carrying: one left alone on purpose, or one that
+            // was already running when DualLink started watching.
+            let key = (SocketAddr::V4(v4.source), SocketAddr::V4(v4.destination));
+            if v4.opens_connection() {
+                handover.opened(key, now);
+                return Verdict::Pass;
+            }
+            if v4.flags & ACK == 0 {
+                return Verdict::Pass;
+            }
+            let closing = v4.flags & (FIN | RST) != 0;
+            let action = handover.outgoing(key, closing, v4.acknowledgment, now, || {
+                let port = v4.source.port();
+                !is_local(*v4.destination.ip()) && !shared.is_own_port(port) && covers(Table::Tcp4, port)
+            });
+            return match action {
+                Action::Leave => Verdict::Pass,
+                Action::End { sequence, first } => {
+                    if first {
+                        shared.moved.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let length = packet::reset_v4(frame, &v4, sequence);
+                    buffer.set_length(length as u32);
+                    Verdict::TurnAround
+                }
+            };
         }
         if v4.protocol == UDP && v4.destination.port() == QUIC_PORT && policy.steer_quic && !is_local(*v4.destination.ip()) {
             let key = (Table::Udp4, v4.source.port());
@@ -302,6 +358,35 @@ fn handle(
             let length = packet::refuse_v6(frame);
             buffer.set_length(length as u32);
             return Verdict::TurnAround;
+        }
+        // A running IPv6 download is only worth ending when its program will be turned to
+        // IPv4 when it reconnects; otherwise it would come back on IPv6, still on one link.
+        if v6.protocol == TCP && policy.move_running && policy.prefer_ipv4 {
+            let key = (
+                SocketAddr::new(v6.source.into(), v6.source_port),
+                SocketAddr::new(v6.destination.into(), v6.destination_port),
+            );
+            if v6.opens_connection() {
+                handover.opened(key, now);
+                return Verdict::Pass;
+            }
+            if v6.flags & ACK == 0 {
+                return Verdict::Pass;
+            }
+            let closing = v6.flags & (FIN | RST) != 0;
+            let action =
+                handover.outgoing(key, closing, v6.acknowledgment, now, || covers(Table::Tcp6, v6.source_port));
+            return match action {
+                Action::Leave => Verdict::Pass,
+                Action::End { sequence, first } => {
+                    if first {
+                        shared.moved.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let length = packet::reset_v6(frame, sequence);
+                    buffer.set_length(length as u32);
+                    Verdict::TurnAround
+                }
+            };
         }
         if v6.protocol == UDP && v6.destination_port == QUIC_PORT && policy.steer_quic {
             let key = (Table::Udp6, v6.source_port);
@@ -462,6 +547,16 @@ mod tests {
         assert!(!p.covers(Some(r"c:\apps\bank.exe")));
         assert!(p.covers(None), "an unidentified program is still combined");
         assert_eq!(p.adapters, ["{D864D3B1-8F4D-4698-AEB2-DD2BC6DAF741}"]);
+    }
+
+    #[test]
+    fn running_downloads_are_moved_only_with_two_links_or_more() {
+        let config = Config::default();
+        assert!(config.move_running);
+        assert!(!Policy::new(&config, ["{A}".to_string()]).move_running, "one link has nothing to combine");
+        assert!(Policy::new(&config, ["{A}".to_string(), "{B}".to_string()]).move_running);
+        let off = Config { move_running: false, ..Config::default() };
+        assert!(!Policy::new(&off, ["{A}".to_string(), "{B}".to_string()]).move_running);
     }
 
     #[test]

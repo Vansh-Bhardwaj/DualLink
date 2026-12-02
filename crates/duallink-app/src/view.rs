@@ -1148,6 +1148,14 @@ fn settings_page(s: &Ui, t: &Theme) -> El {
             note(t, "mode-note", mode_note),
             engine_switch("quic", "Boost browsers", s.config.steer_quic, |c| c.steer_quic = !c.steer_quic),
             engine_switch("ipv4", "Prefer IPv4", s.config.prefer_ipv4, |c| c.prefer_ipv4 = !c.prefer_ipv4),
+            engine_switch("move", "Move downloads already running", s.config.move_running, |c| {
+                c.move_running = !c.move_running
+            }),
+            note(
+                t,
+                "move-note",
+                "Downloads that started before you switched on reconnect once so they can be combined, with no need to pause them.",
+            ),
         ],
     );
 
@@ -1233,11 +1241,9 @@ fn activity_page(s: &Ui, t: &Theme) -> El {
     let value = |v: String| text(v).key("value").font(t.ty.body).color(t.ink_soft);
     // The numbers describe this session of combining; with combining off there is none.
     let on = s.state() == EngineState::On;
-    let (open, routed, bypassed) = s
-        .status
-        .as_ref()
-        .filter(|_| on)
-        .map_or((0, 0, 0), |status| (status.active_connections, status.routed_connections, status.bypassed_connections));
+    let (open, routed, bypassed, moved) = s.status.as_ref().filter(|_| on).map_or((0, 0, 0, 0), |status| {
+        (status.active_connections, status.routed_connections, status.bypassed_connections, status.moved_connections)
+    });
     let now = section(
         t,
         "now",
@@ -1246,6 +1252,7 @@ fn activity_page(s: &Ui, t: &Theme) -> El {
             setting(t, "open", "Open through DualLink", value(open.to_string())),
             setting(t, "routed", "Combined since switched on", value(routed.to_string())),
             setting(t, "bypassed", "Left on their usual connection", value(bypassed.to_string())),
+            setting(t, "moved", "Running downloads moved over", value(moved.to_string())),
         ],
     );
 

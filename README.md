@@ -49,6 +49,8 @@ The DualLink service watches new outgoing connections on the connections you use
 
 A connection stays on the link it started on for its whole life. Combining comes from spreading many connections over the links, which is how game launchers, download managers and browsers already download.
 
+Downloads that were already running when you switched on don't need pausing. DualLink spots the connections that are busy downloading and ends each one once, the way a dropped connection would end. The program reconnects straight away and carries on where it was, now through DualLink. Quiet connections, such as chats, sign-ins and game sessions, are left alone. You can switch this off in Settings with **Move downloads already running**.
+
 | Sharing | What it does |
 |---|---|
 | **Smart** | Picks the connection that is free and quick, and keeps each website on one connection so sign-ins stay put, until a download opens several connections at once. |

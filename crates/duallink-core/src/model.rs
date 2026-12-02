@@ -109,6 +109,9 @@ pub struct Config {
     /// Turn away routed programs' IPv6 connections so they retry over IPv4, which is the
     /// only kind DualLink spreads across links.
     pub prefer_ipv4: bool,
+    /// When switching on, or when a program is added, end downloads that were already
+    /// running so the programs reconnect through DualLink and the downloads combine.
+    pub move_running: bool,
 }
 
 impl Default for Config {
@@ -122,6 +125,7 @@ impl Default for Config {
             links: Vec::new(),
             steer_quic: true,
             prefer_ipv4: true,
+            move_running: true,
         }
     }
 }
@@ -211,6 +215,10 @@ pub struct Status {
     pub routed_connections: u64,
     /// Connections left alone (local network, excluded programs, programs not chosen).
     pub bypassed_connections: u64,
+    /// Running downloads ended so their programs reconnect through DualLink, since combining
+    /// was switched on.
+    #[serde(default)]
+    pub moved_connections: u64,
     /// Milliseconds since the service started, for turning byte counters into speeds.
     pub uptime_ms: u64,
 }

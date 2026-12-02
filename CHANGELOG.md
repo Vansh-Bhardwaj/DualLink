@@ -4,6 +4,7 @@ All notable DualLink changes are recorded here. Versions follow semantic version
 
 ## 5.1.0-dev.1 - 2026-12-02
 
+- Downloads that were already running when combining switched on are combined without pausing them. DualLink reads how fast each running connection is receiving, and ends the busy ones once, as a dropped connection would end, so their programs reconnect through DualLink. Quiet connections are left alone, a server's connections are only moved once every two minutes, and IPv6 downloads are only moved when Prefer IPv4 is on. The same happens when a program is added or a connection joins. **Move downloads already running** in Settings switches it off; Activity counts the downloads moved.
 - Smart sharing spreads a download that opens several connections at once even in the first 15 seconds after switching on. Before, everything opened in that time stayed on the first connection, so a download resumed right after switching on was never combined.
 
 ## 5.0.0 - 2026-11-17
