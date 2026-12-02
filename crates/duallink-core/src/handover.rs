@@ -22,8 +22,11 @@ use std::time::{Duration, Instant};
 pub const BUSY_BYTES: u32 = 512 * 1024;
 /// How long one measurement lasts before it starts again from zero.
 pub const WINDOW: Duration = Duration::from_secs(2);
-/// How long a moved connection keeps being ended, in case Windows let one reset pass.
-const ENDING: Duration = Duration::from_secs(3);
+/// How long a moved connection keeps being ended. Windows ignores a reset whose sequence
+/// number is behind data that arrived after the program's packet was sent, which a fast
+/// download can do. The program's packets are held back meanwhile, so the server soon stops
+/// and resends, the program answers with the exact number, and the next reset is taken.
+const ENDING: Duration = Duration::from_secs(5);
 /// After the first connection to a server is moved, others to it may follow for this long,
 /// so every connection of one download moves together...
 const BATCH: Duration = Duration::from_secs(5);
