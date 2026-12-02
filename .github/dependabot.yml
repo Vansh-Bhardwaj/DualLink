@@ -1,9 +1,14 @@
 version: 2
 updates:
-  - package-ecosystem: nuget
+  - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
+    # The interface framework is pinned to one revision and moved by hand, together with
+    # the patches in Cargo.toml that must match it.
+    ignore:
+      - dependency-name: rune
+      - dependency-name: rune-kit
   - package-ecosystem: github-actions
     directory: /
     schedule:

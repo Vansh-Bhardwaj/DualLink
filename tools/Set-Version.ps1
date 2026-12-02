@@ -53,45 +53,27 @@ $informational = switch ($Stage) {
     'Stable' { $Version }
 }
 
+# VERSION holds the numeric version Windows and the installer use; Cargo.toml holds the full
+# version, prerelease part included, which the app and the service report.
 $versionPath = Join-Path $repoRoot 'VERSION'
-$propsPath = Join-Path $repoRoot 'Directory.Build.props'
-if (-not (Test-Path -LiteralPath $versionPath -PathType Leaf)) { throw "VERSION was not found: $versionPath" }
-if (-not (Test-Path -LiteralPath $propsPath -PathType Leaf)) { throw "Directory.Build.props was not found: $propsPath" }
-
-$propsContent = Get-Content -LiteralPath $propsPath -Raw
-$replacements = [ordered]@{
-    '(?<=<VersionPrefix>)[^<]+' = $Version
-    '(?<=<AssemblyVersion>)[^<]+' = "$Version.0"
-    '(?<=<FileVersion>)[^<]+' = "$Version.0"
-    '(?<=<InformationalVersion>)[^<]+' = $informational
-}
-foreach ($entry in $replacements.GetEnumerator()) {
-    if (-not [regex]::IsMatch($propsContent, $entry.Key)) {
-        throw "Directory.Build.props is missing the expected version element for '$($entry.Key)'."
-    }
-    $updated = [regex]::Replace($propsContent, $entry.Key, [string]$entry.Value, 1)
-    $propsContent = $updated
-}
-
 $cargoPath = Join-Path $repoRoot 'Cargo.toml'
-$cargoContent = $null
-if (Test-Path -LiteralPath $cargoPath -PathType Leaf) {
-    # The native workspace carries the full version, prerelease part included.
-    $cargoContent = Get-Content -LiteralPath $cargoPath -Raw
-    $cargoPattern = '(?m)(?<=^\[workspace\.package\]\r?\nversion = ")[^"]+'
-    if (-not [regex]::IsMatch($cargoContent, $cargoPattern)) {
-        throw 'Cargo.toml is missing the [workspace.package] version line.'
-    }
-    $cargoContent = [regex]::Replace($cargoContent, $cargoPattern, $informational, 1)
-}
+if (-not (Test-Path -LiteralPath $versionPath -PathType Leaf)) { throw "VERSION was not found: $versionPath" }
+if (-not (Test-Path -LiteralPath $cargoPath -PathType Leaf)) { throw "Cargo.toml was not found: $cargoPath" }
 
-if ($PSCmdlet.ShouldProcess("$versionPath and $propsPath", "set DualLink version to $informational")) {
+$cargoContent = Get-Content -LiteralPath $cargoPath -Raw
+$cargoPattern = '(?m)(?<=^\[workspace\.package\]\r?\nversion = ")[^"]+'
+if (-not [regex]::IsMatch($cargoContent, $cargoPattern)) {
+    throw 'Cargo.toml is missing the [workspace.package] version line.'
+}
+$cargoContent = [regex]::Replace($cargoContent, $cargoPattern, $informational, 1)
+
+if ($PSCmdlet.ShouldProcess("$versionPath and $cargoPath", "set DualLink version to $informational")) {
     $Version | Set-Content -LiteralPath $versionPath -Encoding utf8
-    ($propsContent.TrimEnd() + "`n") | Set-Content -LiteralPath $propsPath -Encoding utf8 -NoNewline
-    if ($null -ne $cargoContent) {
-        $cargoContent | Set-Content -LiteralPath $cargoPath -Encoding utf8 -NoNewline
-    }
+    $cargoContent | Set-Content -LiteralPath $cargoPath -Encoding utf8 -NoNewline
+    # Cargo.lock records the workspace's own version too.
+    cargo update --workspace --offline --manifest-path $cargoPath 2>$null
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'Run cargo update --workspace to bring Cargo.lock up to date.' }
 }
 
 Write-Host "DualLink version: $informational"
-Write-Host 'Run build.ps1 with the matching -Stage value before packaging.'
+Write-Host 'Run tools\Package-Native.ps1 to build the installer.'

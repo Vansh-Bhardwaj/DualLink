@@ -1,83 +1,44 @@
 # Local release workflow
 
-This workflow keeps preview and stable packaging reproducible on Windows. It does not create Git tags, push to a remote, publish a GitHub Release, start DualLink, or request administrator approval.
+This workflow keeps development, preview and stable packaging reproducible on Windows. It does not create Git tags, push to a remote, or publish a GitHub Release.
 
 ## Version and branch map
 
-| Work | Branch | Informational version | Tag when reviewed |
+| Work | Branch | Version | Tag when reviewed |
 | --- | --- | --- | --- |
-| Alpha | `v4/alpha` | `4.0.0-alpha.N` | `v4.0.0-alpha.N` |
-| Beta or release candidate | `v4/beta` | `4.0.0-beta.N` or `4.0.0-rc.N` | matching `v4.0.0-...` |
-| Stable | `main` or `v4/stable` | `4.0.0` | `v4.0.0` |
+| Development checkpoint | `v5/dev` | `5.1.0-dev.N` | `v5.1.0-dev.N` |
+| Alpha | `v5/alpha` | `5.1.0-alpha.N` | `v5.1.0-alpha.N` |
+| Beta or release candidate | `v5/beta` | `5.1.0-beta.N` or `5.1.0-rc.N` | matching `v5.1.0-...` |
+| Stable | `main` | `5.1.0` | `v5.1.0` |
 
-The numeric `VERSION` file remains the base version for every preview. `Directory.Build.props` carries the exact preview or stable identity used by the executable, installer, SBOM, and package name.
+`VERSION` holds the numeric version the installer gives Windows. The `[workspace.package]` version in `Cargo.toml` holds the exact identity, which the app and the service report and the installer is named after.
 
 ## Prepare a checkpoint
 
 From the repository root:
 
 ```powershell
-pwsh -NoProfile -File .\tools\Set-Version.ps1 -Version 4.0.0 -Stage Alpha -Number 3 -EnforceBranch
+pwsh -NoProfile -File .\tools\Set-Version.ps1 -Version 5.1.0 -Stage Development -Number 1 -EnforceBranch
 ```
 
-Use `-Stage Beta` or `-Stage ReleaseCandidate` on `v4/beta`, or `-Stage Stable` on `main` after the stable gate is complete. Add `-WhatIf` to preview the metadata change without writing either version file.
+Use `-Stage Alpha`, `-Stage Beta`, `-Stage ReleaseCandidate`, or `-Stage Stable` on the matching branch. Add `-WhatIf` to preview the change without writing anything.
 
-## Build locally
-
-Run the matching stage with branch enforcement enabled:
+## Build the installer
 
 ```powershell
-pwsh -NoProfile -File .\build.ps1 -Stage Alpha -EnforceBranch
-pwsh -NoProfile -File .\build.ps1 -Stage Beta -EnforceBranch
-pwsh -NoProfile -File .\build.ps1 -Stage Stable -EnforceBranch
+pwsh -NoProfile -File .\tools\Package-Native.ps1
 ```
 
-`Auto` is the default stage and derives the stage from `InformationalVersion`. Stable packaging refuses `-SkipTests` and `-SkipInstaller`. Evaluation-only builds may use either switch, but they are not stable-release candidates.
+The script lints and tests the workspace, builds the release executables, refreshes the Rust crate list in `THIRD-PARTY-NOTICES.md`, and builds the offline installer with Inno Setup 6. `-SkipTests` is for local evaluation only.
 
-Before a build, use the no-side-effect gate to validate metadata and all offline installer inputs:
-
-```powershell
-pwsh -NoProfile -File .\build.ps1 -ValidateOnly -Stage Alpha -EnforceBranch
-```
-
-## Verify the package
-
-When the installer is built, `dist\release` is cleaned and must contain exactly these three project-owned assets:
+`dist\release` then holds exactly three files:
 
 1. `DualLink-VERSION-Setup-x64.exe`
 2. `SHA256SUMS.txt`
 3. `DualLink.spdx.json`
 
-The build verifies the SBOM identity, including the privileged service payload, recomputes both SHA-256 entries, checks the installer payload and maintenance hooks, and fails if any extra asset is present. The application, privileged service, and watchdog executables remain internal under `dist\publish` and are delivered through the installer only.
+The executables stay under `target\release` and reach users only through the installer.
 
-The same checks can be run without building:
+## Installer maintenance
 
-```powershell
-pwsh -NoProfile -File .\tools\Test-Release.ps1 `
-  -ReleaseDirectory .\dist\release `
-  -Version 4.0.0-alpha.2 `
-  -InstallerScriptPath .\installer\DualLink.iss
-```
-
-## Installer maintenance checks
-
-The installer keeps one stable AppId and preserves the selected install folder, Start menu group, and shortcut choices. Its maintenance page offers:
-
-- Update or reinstall: writes the new package into the existing installation.
-- Repair: rewrites the application, privileged service, and watchdog payloads without changing the chosen location.
-- Uninstall: runs the registered uninstaller and stops the setup flow after it completes.
-
-To inspect the installed registration and payload without launching setup, changing files, touching the registry, or requesting elevation:
-
-```powershell
-pwsh -NoProfile -File .\tools\Test-Release.ps1 `
-  -ReleaseDirectory .\dist\release `
-  -Version 4.0.0-alpha.2 `
-  -CheckInstalled
-```
-
-Pass `-RequireInstalled` when the check is being used as a gate on a disposable test machine. It reports the registered uninstaller and required payload files; it never performs update, repair, or uninstall itself. Those three flows still require a manual Windows test before a stable release.
-
-## Stable handoff
-
-After the stable gate in [RELEASE-POLICY.md](RELEASE-POLICY.md) is satisfied, review the three files in `dist\release`, verify the installed executable hash and informational version, and only then create the annotated tag and remote Release manually. The local scripts intentionally stop before those remote actions.
+The installer keeps one AppId and its install folder. Running a newer installer stops the DualLink service, replaces the files, and registers and starts the service again. Install, upgrade, and uninstall still need a manual Windows test before a stable release.

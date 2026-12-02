@@ -17,13 +17,16 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
-          $props = [xml](Get-Content -Raw -LiteralPath "Directory.Build.props")
-          $informational = [string]$props.Project.PropertyGroup.InformationalVersion
+          $cargo = Get-Content -Raw -LiteralPath "Cargo.toml"
+          if ($cargo -notmatch '(?m)^\[workspace\.package\]\r?\nversion = "(?<version>[^"]+)"') {
+            throw "Cargo.toml has no [workspace.package] version."
+          }
+          $informational = $Matches.version
           $numeric = (Get-Content -Raw -LiteralPath "VERSION").Trim()
 
           if ($tag -match '^v(?<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-(?:alpha|beta|rc|dev)\.[1-9]\d*)$') {
             if ($informational -ne $Matches.version) {
-              throw "Development tag $tag does not match InformationalVersion $informational."
+              throw "Development tag $tag does not match Cargo.toml version $informational."
             }
             "Development checkpoint validated. No GitHub Release is created by this workflow."
             exit 0
@@ -31,7 +34,7 @@ jobs:
 
           if ($tag -match '^v(?<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$') {
             if ($numeric -ne $Matches.version -or $informational -ne $Matches.version) {
-              throw "Stable tag $tag does not match VERSION ($numeric) and InformationalVersion ($informational)."
+              throw "Stable tag $tag does not match VERSION ($numeric) and Cargo.toml ($informational)."
             }
             "Stable version identity validated. Publishing still requires the manual release gate."
             exit 0
