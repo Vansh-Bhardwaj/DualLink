@@ -392,7 +392,7 @@ impl Router {
         Err(result)
     }
 
-    /// The links to try, best first. lready is how many connections to destination are
+    /// The links to try, best first. `already` is how many connections to `destination` are
     /// open or opening besides this one.
     fn candidates(&self, destination: SocketAddrV4, already: u32) -> Vec<Arc<Link>> {
         let mut state = self.state.lock().unwrap();
@@ -413,8 +413,11 @@ impl Router {
                 pool.rotate_left(first);
             }
             Mode::Smart => {
+                // While warming up, connections opened one after another (a sign-in) stay on
+                // the first link, but a download that opens several at once to one server is
+                // spread straight away. A download moved over just after switching on is one.
                 let warming = now.duration_since(state.started) < self.options.warmup;
-                if !warming {
+                if !warming || already >= SPREAD_FROM {
                     let start = turn % pool.len();
                     pool.rotate_left(start);
                     pool.sort_by(|a, b| a.score().total_cmp(&b.score()));
@@ -657,6 +660,20 @@ mod tests {
             let server = echo_source().await;
             assert_eq!(source_of(&router, server).await, "127.0.0.2");
         }
+    }
+
+    #[tokio::test]
+    async fn smart_spreads_a_parallel_download_even_while_warming_up() {
+        let server = echo_source().await;
+        let router = Router::new(RouterOptions { warmup: Duration::from_secs(60), ..options() }, None);
+        router.set_routes(vec![route("a", [127, 0, 0, 1], 1), route("b", [127, 0, 0, 2], 1)], Mode::Smart);
+        router.begin_session();
+        let mut held = Vec::new();
+        for _ in 0..6 {
+            held.push(router.connect(server).await.unwrap());
+        }
+        let statuses = router.statuses();
+        assert!(statuses.iter().all(|s| s.active_connections >= 2), "both links carry the download: {statuses:?}");
     }
 
     #[tokio::test]

@@ -4,6 +4,8 @@ All notable DualLink changes are recorded here. Versions follow semantic version
 
 ## 5.1.0-dev.1 - 2026-12-02
 
+- Smart sharing spreads a download that opens several connections at once even in the first 15 seconds after switching on. Before, everything opened in that time stayed on the first connection, so a download resumed right after switching on was never combined.
+
 ## 5.0.0 - 2026-11-17
 
 - DualLink 5: a native rewrite that combines any number of connections, for everything on the PC or only chosen programs, with one small background service and a new window. See [the release notes](docs/RELEASE_NOTES_5.0.0.md) and the dev entries below.
