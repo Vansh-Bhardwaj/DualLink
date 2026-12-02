@@ -58,7 +58,6 @@ Type: filesandordirs; Name: "{commonappdata}\DualLink\Recovery"
 [Files]
 Source: "{#PayloadDir}\DualLink.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\DualLinkService.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "prereqs\VC_redist.x64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
 Source: "prereqs\Windows.Packet.Filter.3.6.2.1.x64.msi"; DestDir: "{tmp}"; Flags: deleteafterinstall
 Source: "..\THIRD-PARTY-NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
@@ -72,7 +71,6 @@ Name: "{group}\DualLink"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"
 Name: "{autodesktop}\DualLink"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{tmp}\VC_redist.x64.exe"; Parameters: "/install /quiet /norestart"; StatusMsg: "Installing the Visual C++ runtime..."; Flags: waituntilterminated
 Filename: "msiexec.exe"; Parameters: "/i ""{tmp}\Windows.Packet.Filter.3.6.2.1.x64.msi"" /qn /norestart"; StatusMsg: "Installing the network driver..."; Flags: waituntilterminated; Check: not PacketFilterInstalled
 Filename: "{app}\{#ServiceExeName}"; Parameters: "--install"; StatusMsg: "Starting the DualLink service..."; Flags: waituntilterminated runhidden
 Filename: "{app}\{#AppExeName}"; Description: "Open DualLink now"; Flags: nowait postinstall skipifsilent runasoriginaluser

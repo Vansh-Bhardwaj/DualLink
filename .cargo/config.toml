@@ -1,0 +1,4 @@
+# Link the C runtime into DualLink's executables, so Windows needs no Visual C++
+# redistributable installed and the installer doesn't have to carry one.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

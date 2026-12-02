@@ -1,6 +1,6 @@
 # Third-party notices
 
-DualLink 5 is built from the components below. The installer adds the Windows Packet Filter driver and the Microsoft Visual C++ runtime as separate, unmodified prerequisites.
+DualLink 5 is built from the components below. The installer adds the Windows Packet Filter driver as a separate, unmodified prerequisite.
 
 ## Windows Packet Filter driver 3.6.2.1
 
@@ -16,7 +16,7 @@ The DualLink service talks to the driver through the `ndisapi` crate (MIT, https
 
 ## Rune
 
-The window is drawn with Rune (https://github.com/anomalyco/rune), MIT, © Anomaly, built from revision `3468f3a3b6c690336a94a8a57e66a149c2a422dc`. Its crates and the crates it builds on are listed under Rust crates below.
+The window is drawn with Rune (https://github.com/anomalyco/rune), MIT, © Anomaly, built from revision `a3a375c81847042d1310409d5a563c3176d23728`. Its crates and the crates it builds on are listed under Rust crates below.
 
 ## Inter 4.1
 
@@ -27,9 +27,9 @@ Rune embeds the Inter Regular, Medium, and SemiBold typefaces, which DualLink's 
 - Source: https://github.com/rsms/inter/releases/tag/v4.1
 - Complete license: `licenses/Inter-OFL-1.1.txt`
 
-## Microsoft Visual C++ Redistributable
+## Microsoft C runtime
 
-The installer includes Microsoft Visual C++ Redistributable x64 version 14.44.35211.0, unmodified. Its use and redistribution are governed by the Microsoft Software License Terms displayed by the package and documented at https://visualstudio.microsoft.com/license-terms/.
+The app and the service include the Microsoft C runtime, linked into them when they are built with Visual Studio's tools, so no separate Visual C++ redistributable is installed. Its use is governed by the Microsoft Software License Terms for Visual Studio: https://visualstudio.microsoft.com/license-terms/.
 
 ## Inno Setup
 
