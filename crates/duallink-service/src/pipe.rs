@@ -87,7 +87,7 @@ async fn client(pipe: NamedPipeServer, supervisor: Arc<Supervisor>) {
             _ => return, // closed, idle, failed, or a line with no end within the limit
         }
         let response = match ipc::decode::<Request>(&line[..line.len() - 1]) {
-            Ok(request) => supervisor.answer(request),
+            Ok(request) => supervisor.answer(request).await,
             Err(message) => Response::Error { message },
         };
         if write.write_all(&ipc::encode(&response)).await.is_err() {

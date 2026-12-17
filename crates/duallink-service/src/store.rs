@@ -7,8 +7,9 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::sync::mpsc::{self, SyncSender};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
     ERROR_SUCCESS, GENERIC_EXECUTE, GENERIC_READ, HANDLE, HLOCAL, LocalFree, WIN32_ERROR,
@@ -34,6 +35,8 @@ use windows::Win32::Storage::FileSystem::{
 use windows::core::{PCWSTR, w};
 
 const LOG_LIMIT: u64 = 1024 * 1024;
+/// Lines that can wait to be written before new ones are dropped.
+const LOG_QUEUE: usize = 256;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 
@@ -81,12 +84,47 @@ pub fn save(config: &Config) -> io::Result<()> {
     save_in(&folder(), config)
 }
 
-static LOG: Mutex<()> = Mutex::new(());
+enum LogWork {
+    Line(String),
+    /// Answered once everything queued before it is written.
+    Flush(SyncSender<()>),
+}
+
+static LOG: OnceLock<SyncSender<LogWork>> = OnceLock::new();
+
+/// The queue to the one thread that writes the log, started on first use.
+fn log_queue() -> &'static SyncSender<LogWork> {
+    LOG.get_or_init(|| {
+        let (send, receive) = mpsc::sync_channel(LOG_QUEUE);
+        let _ = std::thread::Builder::new().name("service-log".into()).spawn(move || write_log(receive, &folder()));
+        send
+    })
+}
+
+fn write_log(work: mpsc::Receiver<LogWork>, dir: &Path) {
+    for item in work {
+        match item {
+            LogWork::Line(line) => log_line_in(dir, &line),
+            LogWork::Flush(done) => {
+                let _ = done.send(());
+            }
+        }
+    }
+}
 
 /// Appends one line to the service log, starting a fresh file when it grows past a megabyte.
+/// Another thread does the writing, so a slow disk never holds up connections.
 pub fn log(message: &str) {
-    let _guard = LOG.lock().unwrap();
-    log_in(&folder(), message);
+    let _ = log_queue().try_send(LogWork::Line(log_line(message)));
+}
+
+/// Waits, for two seconds at most, until every line logged so far is written. Call before the
+/// program ends, or its last lines are lost.
+pub fn flush_log() {
+    let (done, finished) = mpsc::sync_channel(1);
+    if log_queue().send(LogWork::Flush(done)).is_ok() {
+        let _ = finished.recv_timeout(Duration::from_secs(2));
+    }
 }
 
 fn load_in(dir: &Path) -> Config {
@@ -163,10 +201,17 @@ fn save_in(dir: &Path, config: &Config) -> io::Result<()> {
 }
 
 fn log_in(dir: &Path, message: &str) {
+    log_line_in(dir, &log_line(message));
+}
+
+fn log_line(message: &str) -> String {
     let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let (h, m, s) = ((seconds / 3600) % 24, (seconds / 60) % 60, seconds % 60);
     let days = seconds / 86_400;
-    let line = format!("{} {h:02}:{m:02}:{s:02}Z {message}\n", date(days));
+    format!("{} {h:02}:{m:02}:{s:02}Z {message}\n", date(days))
+}
+
+fn log_line_in(dir: &Path, line: &str) {
     if std::env::args().any(|a| a == "--console") {
         print!("{line}");
     }
@@ -719,6 +764,30 @@ mod tests {
         assert!(!target.join("service.log").exists());
 
         let _ = fs::remove_dir(&link);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_flush_is_answered_after_the_lines_before_it_are_written() {
+        if !running_with_privileged_default_owner() {
+            return;
+        }
+        let root = temp_root("flush");
+        let dir = root.join("DualLink");
+        let (send, receive) = mpsc::sync_channel(LOG_QUEUE);
+        let written = dir.clone();
+        let writer = std::thread::spawn(move || write_log(receive, &written));
+        for n in 0..50 {
+            send.send(LogWork::Line(log_line(&format!("line {n}")))).unwrap();
+        }
+        let (done, finished) = mpsc::sync_channel(1);
+        send.send(LogWork::Flush(done)).unwrap();
+        finished.recv_timeout(Duration::from_secs(10)).expect("flush is answered");
+        let text = fs::read_to_string(dir.join("service.log")).unwrap();
+        assert_eq!(text.lines().count(), 50);
+        assert!(text.ends_with("line 49\n"));
+        drop(send);
+        writer.join().unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -16,7 +16,7 @@ use std::ffi::OsString;
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
 use std::time::Duration;
-use store::log;
+use store::{flush_log, log};
 use supervisor::Supervisor;
 use tokio::sync::Notify;
 use windows_service::service::{
@@ -47,6 +47,7 @@ fn main() -> ExitCode {
         Err(problem) => {
             eprintln!("{problem}");
             log(&problem);
+            flush_log();
             ExitCode::FAILURE
         }
     }
@@ -60,6 +61,7 @@ async fn work(stop: Arc<Notify>) -> Result<(), String> {
     supervisor.run(listener, stop).await;
     serving.abort();
     log("DualLink service stopped.");
+    flush_log();
     Ok(())
 }
 
@@ -85,6 +87,7 @@ define_windows_service!(ffi_service_main, service_main);
 fn service_main(_arguments: Vec<OsString>) {
     if let Err(problem) = run_as_service() {
         log(&format!("The service failed: {problem}"));
+        flush_log();
     }
 }
 
