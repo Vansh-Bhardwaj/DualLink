@@ -15,8 +15,10 @@ jobs:
       - uses: actions/checkout@v7
       - name: Validate tag and version metadata
         shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:TAG
           $cargo = Get-Content -Raw -LiteralPath "Cargo.toml"
           if ($cargo -notmatch '(?m)^\[workspace\.package\]\r?\nversion = "(?<version>[^"]+)"') {
             throw "Cargo.toml has no [workspace.package] version."
@@ -24,9 +26,9 @@ jobs:
           $informational = $Matches.version
           $numeric = (Get-Content -Raw -LiteralPath "VERSION").Trim()
 
-          if ($tag -match '^v(?<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-(?:alpha|beta|rc|dev)\.[1-9]\d*)$') {
-            if ($informational -ne $Matches.version) {
-              throw "Development tag $tag does not match Cargo.toml version $informational."
+          if ($tag -match '^v(?<version>(?<numeric>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))-(?:alpha|beta|rc|dev)\.[1-9]\d*)$') {
+            if ($informational -ne $Matches.version -or $numeric -ne $Matches.numeric) {
+              throw "Development tag $tag does not match Cargo.toml ($informational) and VERSION ($numeric)."
             }
             "Development checkpoint validated. No GitHub Release is created by this workflow."
             exit 0
