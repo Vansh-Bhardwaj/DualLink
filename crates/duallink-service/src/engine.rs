@@ -7,7 +7,7 @@
 
 use crate::procs::{self, Processes, Table};
 use duallink_core::handover::{Action, Handover};
-use duallink_core::nat::{Nat, Verdict};
+use duallink_core::nat::{Nat, Outgoing, Verdict};
 use duallink_core::packet::{self, ACK, FIN, RST, TCP, UDP};
 use duallink_core::router::{PortWatcher, is_local};
 use duallink_core::{Config, Scope};
@@ -302,16 +302,20 @@ fn handle(
 
     if let Some(v4) = packet::parse_v4(frame) {
         if v4.is_tcp() {
-            let verdict = shared.nat.lock().unwrap().outgoing(frame, &v4, now, |v4| {
+            // Looking up the program can be slow, so the NAT table is unlocked before it: workers
+            // claiming and releasing connections don't wait for it.
+            let outgoing = shared.nat.lock().unwrap().outgoing(frame, &v4);
+            let verdict = match outgoing {
+                Outgoing::Decided(verdict) => verdict,
                 // The service's own connections, made for connections it took over, aren't counted.
-                if shared.is_own_port(v4.source.port()) {
-                    return false;
+                Outgoing::NewConnection if shared.is_own_port(v4.source.port()) => Verdict::Pass,
+                Outgoing::NewConnection => {
+                    let take = !is_local(*v4.destination.ip()) && covers(Table::Tcp4, v4.source.port());
+                    let counter = if take { &shared.routed } else { &shared.bypassed };
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    if take { shared.nat.lock().unwrap().take_over(frame, &v4, now) } else { Verdict::Pass }
                 }
-                let take = !is_local(*v4.destination.ip()) && covers(Table::Tcp4, v4.source.port());
-                let counter = if take { &shared.routed } else { &shared.bypassed };
-                counter.fetch_add(1, Ordering::Relaxed);
-                take
-            });
+            };
             if verdict != Verdict::Pass || !policy.move_running {
                 return verdict;
             }
