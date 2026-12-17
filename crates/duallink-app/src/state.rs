@@ -230,7 +230,7 @@ impl Ui {
                 AppNews::OpenNow(open) => std::mem::replace(&mut self.open_now, open.clone()) != open,
                 AppNews::Log(lines) => std::mem::replace(&mut self.log, lines.clone()) != lines,
                 AppNews::Links(found) => {
-                    let local: Vec<LinkStatus> = found.into_iter().map(|info| idle_link(&self.config, info)).collect();
+                    let local: Vec<LinkStatus> = found.into_iter().map(|info| LinkStatus::idle(&self.config, info)).collect();
                     std::mem::replace(&mut self.local, local.clone()) != local
                 }
             };
@@ -387,28 +387,9 @@ impl Ui {
     }
 }
 
-/// A connection the window found itself, with nothing measured yet.
-pub fn idle_link(config: &Config, info: duallink_core::LinkInfo) -> LinkStatus {
-    let choice = config.choice(&info.id);
-    LinkStatus {
-        info,
-        enabled: choice.enabled,
-        weight: choice.weight,
-        limit_mbps: choice.limit_mbps,
-        healthy: true,
-        active_connections: 0,
-        total_connections: 0,
-        failures: 0,
-        latency_ms: None,
-        downloaded: 0,
-        uploaded: 0,
-    }
-}
-
 /// The last `count` lines of the service's log, oldest first.
 pub fn log_tail(count: usize) -> Vec<String> {
-    let base = std::env::var_os("ProgramData").map_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"), std::path::PathBuf::from);
-    let Ok(text) = std::fs::read_to_string(base.join("DualLink").join("service.log")) else { return Vec::new() };
+    let Ok(text) = std::fs::read_to_string(duallink_core::data_dir().join("service.log")) else { return Vec::new() };
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     lines[lines.len().saturating_sub(count)..].iter().map(|l| l.to_string()).collect()
 }

@@ -1217,8 +1217,7 @@ fn settings_page(s: &Ui, t: &Theme) -> El {
                 "logs",
                 "Log files",
                 word_button(t, "open-logs", "Show folder").on_press(|_: &mut Ui| {
-                    let base = std::env::var_os("ProgramData").map_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"), std::path::PathBuf::from);
-                    let _ = std::process::Command::new("explorer.exe").arg(base.join("DualLink")).spawn();
+                    let _ = std::process::Command::new("explorer.exe").arg(duallink_core::data_dir()).spawn();
                 }),
             ),
         ],
