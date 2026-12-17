@@ -16,25 +16,34 @@ jobs:
         shell: pwsh
         run: Write-Host "Candidate artifacts are for evaluation only; this workflow never creates a GitHub Release."
       - uses: actions/checkout@v7
-      - uses: actions/setup-dotnet@v6
-        with:
-          dotnet-version: 10.0.x
-      - name: Build verified candidate
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component clippy
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Build release
+        run: cargo build --workspace --release --locked
+      - name: Generate SBOM
         shell: pwsh
-        run: ./build.ps1 -SkipInstaller
+        run: |
+          $cargoToml = Get-Content -LiteralPath Cargo.toml -Raw
+          if ($cargoToml -notmatch '(?m)^\[workspace\.package\]\r?\nversion = "(?<version>[^"]+)"') {
+            throw 'Cargo.toml has no [workspace.package] version.'
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          ./tools/Write-NativeNotices.ps1 -SbomPath dist/DualLink.spdx.json -Version $Matches.version
       - uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
-            dist/publish/DualLink.exe
-            dist/publish/DualLink.Service.exe
-            dist/publish/DualLink.Watchdog.exe
+            target/release/DualLink.exe
+            target/release/DualLinkService.exe
             dist/DualLink.spdx.json
       - uses: actions/upload-artifact@v7
         with:
           name: DualLink-${{ github.sha }}
           path: |
-            dist/publish/DualLink.exe
-            dist/publish/DualLink.Service.exe
-            dist/publish/DualLink.Watchdog.exe
+            target/release/DualLink.exe
+            target/release/DualLinkService.exe
             dist/DualLink.spdx.json
           if-no-files-found: error

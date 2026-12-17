@@ -104,7 +104,7 @@ cargo test --workspace
 - `duallink-service`: the Windows service and its packet engine.
 - `duallink-app`: the window.
 
-DualLink 4's .NET code stays in `src/` for reference until it is removed. See the [release policy](docs/RELEASE-POLICY.md) before distributing a build.
+See the [release policy](docs/RELEASE-POLICY.md) before distributing a build.
 
 ## Requirements
 
