@@ -5,11 +5,15 @@ use crate::client::Client;
 use duallink_core::{Config, EngineState, LinkChoice, LinkStatus, Status};
 use rune::Waker;
 use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// How many one-second samples the speed graph keeps.
 pub const HISTORY: usize = 60;
+/// How much of the end of the log is read at first.
+const LOG_CHUNK: u64 = 16 * 1024;
 pub const CAPS_MBPS: [u32; 9] = [0, 5, 10, 25, 50, 100, 250, 500, 1000];
 
 /// Bytes down and up per link id, as last reported.
@@ -74,8 +78,22 @@ pub struct Ui {
     sent: u64,
     changes: Option<Sender<(u64, Config)>>,
     reports: Option<Receiver<Report>>,
-    wanted: Option<Sender<Vec<String>>>,
+    watch: Option<Sender<Watch>>,
+    watching: Watch,
     app_news: Option<Receiver<AppNews>>,
+}
+
+/// What the watching thread should look for: only what the window is showing.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Watch {
+    /// Listed programs whose names and icons are needed.
+    listed: Vec<String>,
+    /// Programs open on screen, offered on the Programs page.
+    programs: bool,
+    /// The service's log, shown on the Activity page.
+    log: bool,
+    /// This PC's connections, shown while the service hasn't said what they are.
+    links: bool,
 }
 
 /// What the program-watching thread found.
@@ -111,7 +129,8 @@ impl Default for Ui {
             sent: 0,
             changes: None,
             reports: None,
-            wanted: None,
+            watch: None,
+            watching: Watch::default(),
             app_news: None,
         }
     }
@@ -152,43 +171,89 @@ impl Ui {
     }
 
     /// Starts the thread that reads program names and icons, and every few seconds looks for
-    /// programs open on screen, so they can be offered with a click.
+    /// what the page on show needs: programs open on screen, the log, or this PC's connections.
+    /// It sleeps while none of those are shown.
     fn watch_programs(&mut self, wake: Waker) {
-        let (wanted_tx, wanted_rx) = mpsc::channel::<Vec<String>>();
+        let (watch_tx, watch_rx) = mpsc::channel::<Watch>();
         let (news_tx, news_rx) = mpsc::channel();
-        self.wanted = Some(wanted_tx);
+        self.watch = Some(watch_tx);
         self.app_news = Some(news_rx);
-        let _ = self.wanted.as_ref().map(|w| w.send(self.listed_paths()));
+        self.watching = self.to_watch();
+        let mut watch = self.watching.clone();
         std::thread::spawn(move || {
             let mut known = std::collections::HashSet::new();
-            let mut wanted: Vec<String> = Vec::new();
+            let log_path = duallink_core::data_dir().join("service.log");
+            let mut log_stamp = None;
             loop {
-                let open = apps::open_now();
-                let lower: Vec<String> = open.iter().map(|p| p.to_lowercase()).collect();
-                let mut fresh = false;
-                for path in open.iter().chain(wanted.iter()) {
+                let open = if watch.programs { apps::open_now() } else { Vec::new() };
+                let mut news = Vec::new();
+                for path in open.iter().chain(&watch.listed) {
                     if known.insert(path.to_lowercase()) {
-                        fresh |= news_tx.send(AppNews::Info(AppInfo::read(path))).is_ok();
+                        news.push(AppNews::Info(AppInfo::read(path)));
                     }
                 }
-                if news_tx.send(AppNews::OpenNow(lower)).is_err() || news_tx.send(AppNews::Log(log_tail(40))).is_err()
-                    || news_tx.send(AppNews::Links(duallink_core::links::discover().unwrap_or_default())).is_err()
-                {
-                    return;
+                if watch.programs {
+                    news.push(AppNews::OpenNow(open.iter().map(|p| p.to_lowercase()).collect()));
                 }
-                if fresh {
+                if watch.log {
+                    let stamp = std::fs::metadata(&log_path).ok().map(|m| (m.len(), m.modified().ok()));
+                    if log_stamp.as_ref() != Some(&stamp) {
+                        news.push(AppNews::Log(log_tail(&log_path, 40).unwrap_or_default()));
+                        log_stamp = Some::<Option<(u64, Option<SystemTime>)>>(stamp);
+                    }
+                }
+                if watch.links {
+                    news.push(AppNews::Links(duallink_core::links::discover().unwrap_or_default()));
+                }
+                let found = !news.is_empty();
+                for item in news {
+                    if news_tx.send(item).is_err() {
+                        return;
+                    }
+                }
+                if found {
                     wake();
                 }
-                match wanted_rx.recv_timeout(Duration::from_secs(4)) {
-                    Ok(list) => wanted = list,
+                let next = if watch.programs || watch.log || watch.links {
+                    watch_rx.recv_timeout(Duration::from_secs(4))
+                } else {
+                    watch_rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                };
+                match next {
+                    Ok(next) => watch = next,
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
-                while let Ok(list) = wanted_rx.try_recv() {
-                    wanted = list;
+                while let Ok(next) = watch_rx.try_recv() {
+                    watch = next;
                 }
             }
         });
+    }
+
+    fn to_watch(&self) -> Watch {
+        Watch {
+            listed: self.listed_paths(),
+            programs: self.page == Page::Programs,
+            log: self.page == Page::Activity,
+            links: self.status.is_none() || self.offline.is_some(),
+        }
+    }
+
+    /// Tells the watching thread when what it should look for has changed.
+    fn update_watch(&mut self) {
+        let next = self.to_watch();
+        if next != self.watching {
+            if let Some(watch) = &self.watch {
+                let _ = watch.send(next.clone());
+            }
+            self.watching = next;
+        }
+    }
+
+    pub fn set_page(&mut self, page: Page) {
+        self.page = page;
+        self.update_watch();
     }
 
     /// The listed programs given as full paths: the ones whose icons can be read without
@@ -218,14 +283,16 @@ impl Ui {
             .collect()
     }
 
-    /// Takes in everything the service has reported since the last frame.
+    /// Takes in everything the service has reported since the last frame. Returns whether
+    /// anything on show may have changed.
     pub fn absorb(&mut self) -> bool {
         let Some(reports) = &self.reports else { return false };
         let pending: Vec<Report> = reports.try_iter().collect();
-        let mut changed = !pending.is_empty();
+        let mut changed = false;
         for report in pending {
-            self.take(report);
+            changed |= self.take(report);
         }
+        self.update_watch();
         let news: Vec<AppNews> = self.app_news.as_ref().map(|n| n.try_iter().collect()).unwrap_or_default();
         for item in news {
             changed |= match item {
@@ -241,7 +308,24 @@ impl Ui {
         changed
     }
 
-    pub fn take(&mut self, report: Report) {
+    /// Takes in one report. Returns whether it changed anything but the service's clock.
+    pub fn take(&mut self, report: Report) -> bool {
+        let status = self.status.clone();
+        let before = (self.offline.clone(), self.refused.clone(), self.config.clone(), self.speeds.clone(), self.history.clone());
+        self.take_in(report);
+        let same_status = match (status, &self.status) {
+            (Some(old), Some(new)) => Status { uptime_ms: new.uptime_ms, ..old } == *new,
+            (old, new) => old == *new,
+        };
+        !same_status
+            || before.0 != self.offline
+            || before.1 != self.refused
+            || before.2 != self.config
+            || before.3 != self.speeds
+            || before.4 != self.history
+    }
+
+    fn take_in(&mut self, report: Report) {
         match report.result {
             Ok(status) => {
                 self.offline = None;
@@ -299,9 +383,7 @@ impl Ui {
         if let Some(changes) = &self.changes {
             let _ = changes.send((self.sent, self.config.clone()));
         }
-        if let Some(wanted) = &self.wanted {
-            let _ = wanted.send(self.listed_paths());
-        }
+        self.update_watch();
     }
 
     /// The connections to show: the service's, or while it can't be reached, the ones this PC has.
@@ -390,11 +472,26 @@ impl Ui {
     }
 }
 
-/// The last `count` lines of the service's log, oldest first.
-pub fn log_tail(count: usize) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(duallink_core::data_dir().join("service.log")) else { return Vec::new() };
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    lines[lines.len().saturating_sub(count)..].iter().map(|l| l.to_string()).collect()
+/// The last `count` lines of a log that aren't blank, oldest first. Reads back from the end,
+/// so a long log costs no more than a short one.
+fn log_tail(path: &Path, count: usize) -> std::io::Result<Vec<String>> {
+    let mut file = std::fs::File::open(path)?;
+    let length = file.metadata()?.len();
+    let mut take = LOG_CHUNK;
+    loop {
+        let start = length.saturating_sub(take);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        file.by_ref().take(length - start).read_to_end(&mut bytes)?;
+        // Starting part-way through the file, the first line is probably cut short.
+        let whole = if start == 0 { 0 } else { bytes.iter().position(|&b| b == b'\n').map_or(bytes.len(), |at| at + 1) };
+        let text = String::from_utf8_lossy(&bytes[whole..]);
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        if start == 0 || lines.len() >= count {
+            return Ok(lines[lines.len().saturating_sub(count)..].iter().map(|l| l.to_string()).collect());
+        }
+        take *= 2;
+    }
 }
 
 /// The next speed cap up or down from `current` in [`CAPS_MBPS`].
@@ -414,6 +511,66 @@ pub fn step_cap(current: u32, up: bool) -> u32 {
 mod tests {
     use super::*;
     use duallink_core::{LinkInfo, LinkKind};
+
+    #[test]
+    fn the_end_of_a_log_reads_the_same_as_reading_all_of_it() {
+        let path = std::env::temp_dir().join(format!("duallink-tail-{}.log", std::process::id()));
+        let long: String = (0..5000).map(|n| format!("2026-12-17 12:00:00Z event {n} αβγ\n")).collect();
+        let blanks = format!("first\r\nsecond\n{}last", "   \n".repeat(9000));
+        for text in ["", "one\n", "one\r\n\r\n  \ntwo", &long, &blanks] {
+            std::fs::write(&path, text).unwrap();
+            for count in [0, 1, 3, 40] {
+                let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+                assert_eq!(log_tail(&path, count).unwrap(), lines[lines.len().saturating_sub(count)..]);
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(log_tail(&path, 40).is_err());
+    }
+
+    #[test]
+    fn only_a_report_that_changes_something_asks_for_a_redraw() {
+        let mut ui = Ui::default();
+        let mut second = 0;
+        let mut tick = |ui: &mut Ui, bytes| {
+            second += 1;
+            ui.take(report(0, second * 1000, vec![link("a", bytes)], Config::default()))
+        };
+        assert!(tick(&mut ui, 0));
+        for _ in 0..HISTORY {
+            tick(&mut ui, 0);
+        }
+        assert!(!tick(&mut ui, 0), "only the clock moved");
+        assert!(tick(&mut ui, 1_000_000));
+        for _ in 0..HISTORY {
+            assert!(tick(&mut ui, 1_000_000), "the chart is still scrolling");
+        }
+        assert!(!tick(&mut ui, 1_000_000), "the traffic has left the chart");
+        let gone = || Report { seen: 0, result: Err(crate::client::NOT_RUNNING.into()) };
+        assert!(ui.take(gone()));
+        assert!(!ui.take(gone()));
+    }
+
+    #[test]
+    fn only_what_is_on_show_is_looked_for() {
+        let (send, receive) = mpsc::channel();
+        let mut ui = Ui { watch: Some(send), ..Ui::default() };
+        assert!(ui.to_watch().links, "until the service answers, this PC's connections are shown");
+        ui.take(report(0, 1000, vec![link("a", 0)], Config::default()));
+        ui.update_watch();
+        assert_eq!(receive.try_recv().unwrap_or_default(), Watch::default());
+        ui.set_page(Page::Programs);
+        assert_eq!(receive.try_recv().unwrap(), Watch { programs: true, ..Watch::default() });
+        ui.set_page(Page::Activity);
+        assert_eq!(receive.try_recv().unwrap(), Watch { log: true, ..Watch::default() });
+        ui.set_page(Page::Activity);
+        assert!(receive.try_recv().is_err(), "nothing new to say");
+        ui.take(Report { seen: 0, result: Err(crate::client::NOT_RUNNING.into()) });
+        ui.update_watch();
+        assert!(receive.try_recv().unwrap().links);
+        ui.add_program(r"C:\Tools\fetch.exe");
+        assert_eq!(receive.try_recv().unwrap().listed, [r"C:\Tools\fetch.exe"]);
+    }
 
     fn link(id: &str, downloaded: u64) -> LinkStatus {
         LinkStatus {
