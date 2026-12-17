@@ -2,6 +2,12 @@
 
 All notable DualLink changes are recorded here. Versions follow semantic versioning.
 
+## 5.1.0-dev.3 - 2026-12-17
+
+- Looking up which program opened a new connection no longer holds up the connections DualLink is already carrying: they can start and finish while the lookup runs.
+- The app and the service share one copy of the helpers for the data folder, program paths and unmeasured connections.
+- The tag check also compares a development tag with `VERSION`, and reads the tag name as data rather than as part of its script.
+
 ## 5.1.0-dev.2 - 2026-12-02
 
 - The notification-area menu shows what DualLink is doing and switches it from there: the combined speed beside DualLink's mark, a tick for combining, a submenu with the current way of spreading traffic, and each connection in its colour with its speed. A connection's dot is filled while it is used and hollow while it isn't; choosing it switches it. The icon is in colour while combining and grey while not, and its tooltip gives the speed. The menu follows the service even while the window is closed.
