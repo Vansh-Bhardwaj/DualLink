@@ -49,9 +49,26 @@ pub fn folder() -> PathBuf {
     duallink_core::data_dir()
 }
 
-/// Ensures `%ProgramData%\DualLink` exists with a protected privileged DACL and is not a reparse point.
+/// Makes sure `%ProgramData%\DualLink` exists, is a real folder, and can only be changed by
+/// Windows and administrators. Called by setup. Something there that can't be trusted is moved
+/// aside and replaced, so it can't keep DualLink from starting or from saving its settings.
 pub fn prepare_folder() -> io::Result<()> {
-    ensure_trusted_dir(&folder(), true)
+    prepare_folder_at(&folder())
+}
+
+fn prepare_folder_at(dir: &Path) -> io::Result<()> {
+    let refused = match ensure_trusted_dir(dir, true) {
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => error,
+        result => return result,
+    };
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut aside = dir.as_os_str().to_owned();
+    aside.push(format!(".untrusted-{seconds}"));
+    // Renaming a junction or link renames it, not what it points to.
+    std::fs::rename(dir, &aside)?;
+    ensure_trusted_dir(dir, true)?;
+    log_in(dir, &format!("The data folder was replaced ({refused}). The old one is {}.", Path::new(&aside).display()));
+    Ok(())
 }
 
 /// The saved configuration, or the defaults when there is none or it cannot be used.
@@ -702,6 +719,33 @@ mod tests {
         assert!(!target.join("service.log").exists());
 
         let _ = fs::remove_dir(&link);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn setup_moves_an_untrusted_folder_aside() {
+        if !running_with_privileged_default_owner() {
+            return;
+        }
+        let root = temp_root("aside");
+        let target = root.join("target");
+        let dir = root.join("DualLink");
+        fs::create_dir_all(&target).expect("create junction target");
+        fs::write(target.join("keep.txt"), "untouched").expect("seed target");
+        let status = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&dir).arg(&target).status().expect("invoke mklink /J");
+        assert!(status.success(), "mklink /J must succeed");
+
+        prepare_folder_at(&dir).expect("setup must recover");
+        assert!(save_in(&dir, &Config::default()).is_ok(), "settings can be saved again");
+        assert!(dir.join("service.log").exists());
+        assert_eq!(fs::read_to_string(target.join("keep.txt")).unwrap(), "untouched");
+        assert!(!target.join("config.json").exists());
+
+        for entry in fs::read_dir(&root).unwrap().flatten() {
+            if entry.file_name().to_string_lossy().contains("untrusted") {
+                let _ = fs::remove_dir(entry.path());
+            }
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
