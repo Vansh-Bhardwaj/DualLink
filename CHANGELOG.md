@@ -5,6 +5,9 @@ All notable DualLink changes are recorded here. Versions follow semantic version
 ## 5.1.0-dev.3 - 2026-12-17
 
 - Looking up which program opened a new connection no longer holds up the connections DualLink is already carrying: they can start and finish while the lookup runs.
+- Only Windows and administrators can change DualLink's data folder now. Before, any account on the PC could add files there, where the service, which runs with system rights, reads its settings and writes its log. The service refuses links and files it can't trust, setup moves an untrusted folder aside and makes a clean one, and uninstalling never follows a link out of the folder.
+- Slow work in the service no longer holds up connections: finding links, saving settings, starting and stopping the packet engine, and writing the log each run apart from the traffic. The app gets an answer while combining is still starting, and unchanged links are no longer applied again every two seconds.
+- The window does less while nothing happens. It looks for open programs only on the Programs page and reads the log only on Activity, only when it has grown, and only its end; and it redraws only when something it shows has changed. The notification-area menu keeps its live speeds.
 - The app and the service share one copy of the helpers for the data folder, program paths and unmeasured connections.
 - The tag check also compares a development tag with `VERSION`, and reads the tag name as data rather than as part of its script.
 
