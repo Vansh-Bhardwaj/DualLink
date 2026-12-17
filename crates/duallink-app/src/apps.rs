@@ -3,21 +3,18 @@
 
 use rune::Pixels;
 use std::collections::HashSet;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW, HGDIOBJ,
     ReleaseDC,
 };
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
-use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
 use windows::Win32::UI::Shell::SHDefExtractIconW;
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetIconInfo, GetWindow, GetWindowLongW, GetWindowTextLengthW,
     GetWindowThreadProcessId, HICON, ICONINFO, IsWindowVisible, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::core::{BOOL, PCWSTR};
 
 /// Icons are read at this many pixels, enough for a 32 pt tile on a 1.5× screen.
 pub const ICON_PIXELS: u32 = 48;
@@ -43,7 +40,7 @@ impl AppInfo {
     }
 }
 
-fn wide(text: &str) -> Vec<u16> {
+pub(crate) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
@@ -207,24 +204,12 @@ pub fn open_now() -> Vec<String> {
     let me = std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
     let mut seen = HashSet::new();
     pids.into_iter()
-        .filter_map(process_path)
+        .filter_map(duallink_core::process::image_path)
         .filter(|path| {
             let lower = path.to_lowercase();
             !lower.starts_with(&system) && lower != me && seen.insert(lower)
         })
         .collect()
-}
-
-fn process_path(pid: u32) -> Option<String> {
-    unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buffer = [0u16; 1024];
-        let mut length = buffer.len() as u32;
-        let result = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut length);
-        let _ = CloseHandle(process);
-        result.ok()?;
-        Some(String::from_utf16_lossy(&buffer[..length as usize]))
-    }
 }
 
 #[cfg(test)]

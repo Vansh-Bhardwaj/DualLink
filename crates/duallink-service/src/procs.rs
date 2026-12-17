@@ -2,16 +2,12 @@
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_UDP6ROW_OWNER_PID,
     MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
 };
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
-use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
-use windows::core::PWSTR;
 
 /// A process id can be handed to a new program once the old one exits, so paths are only
 /// trusted briefly.
@@ -62,7 +58,7 @@ impl Processes {
         if self.paths.len() > 4096 {
             self.paths.retain(|_, (_, read)| now.duration_since(*read) < PATH_TTL);
         }
-        let path = image_path(pid).map(|p| p.to_lowercase());
+        let path = duallink_core::process::image_path(pid).map(|p| p.to_lowercase());
         self.paths.insert(pid, (path.clone(), now));
         path
     }
@@ -116,18 +112,6 @@ fn read_table(table: Table) -> Option<Vec<u32>> {
         size = (buffer.len() * 4) as u32;
     }
     None
-}
-
-fn image_path(pid: u32) -> Option<String> {
-    unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buffer = [0u16; 1024];
-        let mut length = buffer.len() as u32;
-        let result = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut length);
-        let _ = CloseHandle(process);
-        result.ok()?;
-        Some(String::from_utf16_lossy(&buffer[..length as usize]))
-    }
 }
 
 /// Whether a program's path matches an entry: a full path matches exactly, a bare file name

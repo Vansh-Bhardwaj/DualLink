@@ -179,22 +179,9 @@ impl Supervisor {
             .links
             .iter()
             .map(|info| {
-                let choice = inner.config.choice(&info.id);
                 measured.iter().find(|m| m.info.id == info.id).cloned().map_or_else(
-                    || LinkStatus {
-                        info: info.clone(),
-                        enabled: choice.enabled,
-                        weight: choice.weight,
-                        limit_mbps: choice.limit_mbps,
-                        healthy: true,
-                        active_connections: 0,
-                        total_connections: 0,
-                        failures: 0,
-                        latency_ms: None,
-                        downloaded: 0,
-                        uploaded: 0,
-                    },
-                    |m| LinkStatus { info: info.clone(), enabled: choice.enabled, ..m },
+                    || LinkStatus::idle(&inner.config, info.clone()),
+                    |m| LinkStatus { info: info.clone(), enabled: inner.config.choice(&info.id).enabled, ..m },
                 )
             })
             .collect();

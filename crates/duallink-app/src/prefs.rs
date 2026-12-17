@@ -86,7 +86,7 @@ pub mod autostart {
                 return result == ERROR_SUCCESS || !enabled();
             }
             let Some(command) = command() else { return false };
-            let wide: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
+            let wide = crate::apps::wide(&command);
             RegSetKeyValueW(HKEY_CURRENT_USER, KEY, NAME, REG_SZ.0, Some(wide.as_ptr().cast()), (wide.len() * 2) as u32)
                 == ERROR_SUCCESS
         }

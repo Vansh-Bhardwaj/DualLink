@@ -10,8 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const LOG_LIMIT: u64 = 1024 * 1024;
 
 pub fn folder() -> PathBuf {
-    let base = std::env::var_os("ProgramData").map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
-    base.join("DualLink")
+    duallink_core::data_dir()
 }
 
 fn config_path() -> PathBuf {

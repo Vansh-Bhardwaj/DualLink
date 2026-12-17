@@ -452,8 +452,6 @@ fn reconcile(driver: &Ndisapi, event: HANDLE, policy: &Policy, bound: &mut Vec<B
 /// Asks the driver to hand over only what DualLink acts on (outgoing TCP, and outgoing UDP
 /// to port 443) and to pass everything else itself, so other traffic never visits this process.
 fn install_filters(driver: &Ndisapi) -> windows::core::Result<()> {
-    const TCP: u8 = 6;
-    const UDP: u8 = 17;
     let v4 = |protocol: u8| {
         NetworkLayerFilter::new(
             IPV4,
@@ -509,10 +507,10 @@ fn install_filters(driver: &Ndisapi) -> windows::core::Result<()> {
         )
     };
     let table = StaticFilterTable::<5>::from_filters([
-        outgoing(v4(TCP), None),
-        outgoing(v4(UDP), Some(to_quic())),
-        outgoing(v6(TCP), None),
-        outgoing(v6(UDP), Some(to_quic())),
+        outgoing(v4(packet::TCP), None),
+        outgoing(v4(packet::UDP), Some(to_quic())),
+        outgoing(v6(packet::TCP), None),
+        outgoing(v6(packet::UDP), Some(to_quic())),
         StaticFilter::new(
             0,
             DirectionFlags::PACKET_FLAG_ON_SEND_RECEIVE,

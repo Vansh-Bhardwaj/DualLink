@@ -189,6 +189,26 @@ pub struct LinkStatus {
     pub uploaded: u64,
 }
 
+impl LinkStatus {
+    /// An unmeasured status for one link, initialised from the user's choices in `config`.
+    pub fn idle(config: &Config, info: LinkInfo) -> Self {
+        let choice = config.choice(&info.id);
+        LinkStatus {
+            info,
+            enabled: choice.enabled,
+            weight: choice.weight,
+            limit_mbps: choice.limit_mbps,
+            healthy: true,
+            active_connections: 0,
+            total_connections: 0,
+            failures: 0,
+            latency_ms: None,
+            downloaded: 0,
+            uploaded: 0,
+        }
+    }
+}
+
 /// What the engine is doing right now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -221,4 +241,64 @@ pub struct Status {
     pub moved_connections: u64,
     /// Milliseconds since the service started, for turning byte counters into speeds.
     pub uptime_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_link(id: &str) -> LinkInfo {
+        LinkInfo {
+            id: id.into(),
+            name: "Ethernet".into(),
+            description: "Realtek PCIe GbE".into(),
+            kind: LinkKind::Ethernet,
+            if_index: 7,
+            address: Ipv4Addr::new(192, 168, 1, 10),
+            gateway: Ipv4Addr::new(192, 168, 1, 1),
+        }
+    }
+
+    #[test]
+    fn idle_link_uses_defaults_when_unconfigured() {
+        let info = sample_link("{abc}");
+        let status = LinkStatus::idle(&Config::default(), info.clone());
+        assert_eq!(
+            status,
+            LinkStatus {
+                info,
+                enabled: true,
+                weight: 1,
+                limit_mbps: 0,
+                healthy: true,
+                active_connections: 0,
+                total_connections: 0,
+                failures: 0,
+                latency_ms: None,
+                downloaded: 0,
+                uploaded: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn idle_link_applies_configured_choice_case_insensitively() {
+        let config = Config {
+            links: vec![LinkChoice { id: "{ABC}".into(), enabled: false, weight: 4, limit_mbps: 250 }],
+            ..Config::default()
+        };
+        let info = sample_link("{abc}");
+        let status = LinkStatus::idle(&config, info.clone());
+        assert_eq!(status.info, info);
+        assert!(!status.enabled);
+        assert_eq!(status.weight, 4);
+        assert_eq!(status.limit_mbps, 250);
+        assert!(status.healthy);
+        assert_eq!(status.active_connections, 0);
+        assert_eq!(status.total_connections, 0);
+        assert_eq!(status.failures, 0);
+        assert_eq!(status.latency_ms, None);
+        assert_eq!(status.downloaded, 0);
+        assert_eq!(status.uploaded, 0);
+    }
 }
