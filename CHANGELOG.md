@@ -4,6 +4,7 @@ All notable DualLink changes are recorded here. Versions follow semantic version
 
 ## 5.1.0-dev.3 - 2026-12-17
 
+- Smart sharing uses every connection for speed tests and downloads that open more connections as they go. Before, loading one small page was taken as a measurement of how fast a connection was, so after a little browsing a whole speed test could run on one connection while the other carried nothing. Only transfers that stay heavy for a few seconds count now, connections that open together are shared out as they open, and a server that has carried a heavy transfer is no longer kept on one connection. Sign-ins still keep one address.
 - Looking up which program opened a new connection no longer holds up the connections DualLink is already carrying: they can start and finish while the lookup runs.
 - Only Windows and administrators can change DualLink's data folder now. Before, any account on the PC could add files there, where the service, which runs with system rights, reads its settings and writes its log. The service refuses links and files it can't trust, setup moves an untrusted folder aside and makes a clean one, and uninstalling never follows a link out of the folder.
 - Slow work in the service no longer holds up connections: finding links, saving settings, starting and stopping the packet engine, and writing the log each run apart from the traffic. The app gets an answer while combining is still starting, and unchanged links are no longer applied again every two seconds.
