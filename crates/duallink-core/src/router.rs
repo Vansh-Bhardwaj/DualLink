@@ -97,6 +97,8 @@ pub struct Router {
     watcher: Option<Arc<dyn PortWatcher>>,
     state: Mutex<State>,
     turn: AtomicU64,
+    #[cfg(test)]
+    remembered_scans: AtomicU64,
 }
 
 struct State {
@@ -256,6 +258,8 @@ impl Router {
                 started: Instant::now(),
             }),
             turn: AtomicU64::new(0),
+            #[cfg(test)]
+            remembered_scans: AtomicU64::new(0),
         }
     }
 
@@ -263,8 +267,11 @@ impl Router {
     /// out takes no new ones.
     pub fn set_routes(&self, routes: Vec<Route>, mode: Mode) {
         let mut state = self.state.lock().unwrap();
-        for link in state.known.values() {
-            *link.accepting.lock().unwrap() = false;
+        if state.mode == mode
+            && state.active.len() == routes.len()
+            && state.active.iter().zip(&routes).all(|(link, route)| *link.route.lock().unwrap() == *route)
+        {
+            return;
         }
         let mut active = Vec::with_capacity(routes.len());
         for route in routes {
@@ -290,7 +297,17 @@ impl Router {
             *link.accepting.lock().unwrap() = true;
             active.push(link);
         }
-        state.remembered.retain(|_, (link, _)| active.iter().any(|a| Arc::ptr_eq(a, link)));
+        for link in state.known.values() {
+            if !active.iter().any(|a| Arc::ptr_eq(a, link)) {
+                *link.accepting.lock().unwrap() = false;
+            }
+        }
+        let removed_any = state.active.iter().any(|old| !active.iter().any(|new| Arc::ptr_eq(old, new)));
+        if removed_any {
+            #[cfg(test)]
+            self.remembered_scans.fetch_add(1, Ordering::Relaxed);
+            state.remembered.retain(|_, (link, _)| active.iter().any(|a| Arc::ptr_eq(a, link)));
+        }
         state.active = active;
         state.mode = mode;
     }
@@ -710,5 +727,71 @@ mod tests {
         for public in ["1.1.1.1", "8.8.8.8", "172.32.0.1", "100.128.0.1", "93.184.216.34"] {
             assert!(!is_local(public.parse().unwrap()), "{public}");
         }
+    }
+
+    #[test]
+    fn unchanged_set_routes_keeps_accepting_true_and_skips_remembered_scan() {
+        use std::sync::atomic::AtomicBool;
+
+        let router = Arc::new(Router::new(options(), None));
+        let initial = vec![route("a", [127, 0, 0, 1], 1), route("b", [127, 0, 0, 2], 1)];
+        router.set_routes(initial.clone(), Mode::Smart);
+
+        let (link_a, link_b) = {
+            let mut state = router.state.lock().unwrap();
+            let a = state.active[0].clone();
+            let b = state.active[1].clone();
+            let until = Instant::now() + Duration::from_secs(600);
+            for i in 0..4096u16 {
+                let dest = SocketAddrV4::new(Ipv4Addr::new(198, 51, (i >> 8) as u8, (i & 0xFF) as u8), 443);
+                let link = if i % 2 == 0 { a.clone() } else { b.clone() };
+                state.remembered.insert(dest, (link, until));
+            }
+            (a, b)
+        };
+
+        assert_eq!(router.remembered_scans.load(Ordering::Relaxed), 0);
+
+        // Concurrently probe `reserve()` on link_a while calling set_routes with unchanged routes.
+        let stop = Arc::new(AtomicBool::new(false));
+        let missed = Arc::new(AtomicBool::new(false));
+        let probe_link = link_a.clone();
+        let probe_stop = stop.clone();
+        let probe_missed = missed.clone();
+        let probe = std::thread::spawn(move || {
+            while !probe_stop.load(Ordering::Relaxed) {
+                if probe_link.reserve() {
+                    probe_link.release();
+                } else {
+                    probe_missed.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+
+        for _ in 0..100 {
+            router.set_routes(initial.clone(), Mode::Smart);
+        }
+        // Even when adding a third link or changing weights, existing active links stay accepting
+        // and remembered is not scanned because no link was removed.
+        router.set_routes(
+            vec![route("a", [127, 0, 0, 1], 2), route("b", [127, 0, 0, 2], 1), route("c", [127, 0, 0, 3], 1)],
+            Mode::Smart,
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        probe.join().unwrap();
+
+        assert!(!missed.load(Ordering::Relaxed), "active link accepting flag must never flip to false");
+        assert!(*link_a.accepting.lock().unwrap());
+        assert!(*link_b.accepting.lock().unwrap());
+        assert_eq!(router.remembered_scans.load(Ordering::Relaxed), 0, "remembered must not be scanned");
+        assert_eq!(router.state.lock().unwrap().remembered.len(), 4096);
+
+        // Removing link_b flips only link_b's accepting to false and prunes its remembered entries.
+        router.set_routes(vec![route("a", [127, 0, 0, 1], 2)], Mode::Smart);
+        assert!(*link_a.accepting.lock().unwrap());
+        assert!(!*link_b.accepting.lock().unwrap());
+        assert_eq!(router.remembered_scans.load(Ordering::Relaxed), 1);
+        assert_eq!(router.state.lock().unwrap().remembered.len(), 2048);
     }
 }
