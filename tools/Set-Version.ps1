@@ -54,44 +54,47 @@ $informational = switch ($Stage) {
 }
 
 $versionPath = Join-Path $repoRoot 'VERSION'
+$cargoPath = Join-Path $repoRoot 'Cargo.toml'
 $propsPath = Join-Path $repoRoot 'Directory.Build.props'
 if (-not (Test-Path -LiteralPath $versionPath -PathType Leaf)) { throw "VERSION was not found: $versionPath" }
-if (-not (Test-Path -LiteralPath $propsPath -PathType Leaf)) { throw "Directory.Build.props was not found: $propsPath" }
+if (-not (Test-Path -LiteralPath $cargoPath -PathType Leaf)) { throw "Cargo.toml was not found: $cargoPath" }
 
-$propsContent = Get-Content -LiteralPath $propsPath -Raw
-$replacements = [ordered]@{
-    '(?<=<VersionPrefix>)[^<]+' = $Version
-    '(?<=<AssemblyVersion>)[^<]+' = "$Version.0"
-    '(?<=<FileVersion>)[^<]+' = "$Version.0"
-    '(?<=<InformationalVersion>)[^<]+' = $informational
+# The native workspace carries the full version, prerelease part included.
+$cargoContent = Get-Content -LiteralPath $cargoPath -Raw
+$cargoPattern = '(?m)(^\[workspace\.package\]\r?\n(?:(?!\[)[^\r\n]*\r?\n)*?version\s*=\s*")[^"]+(")'
+if (-not [regex]::IsMatch($cargoContent, $cargoPattern)) {
+    throw 'Cargo.toml is missing the [workspace.package] version line.'
 }
-foreach ($entry in $replacements.GetEnumerator()) {
-    if (-not [regex]::IsMatch($propsContent, $entry.Key)) {
-        throw "Directory.Build.props is missing the expected version element for '$($entry.Key)'."
+$cargoContent = [regex]::Replace($cargoContent, $cargoPattern, ('${1}' + $informational + '${2}'), 1)
+
+$propsContent = $null
+if (Test-Path -LiteralPath $propsPath -PathType Leaf) {
+    $propsContent = Get-Content -LiteralPath $propsPath -Raw
+    $replacements = [ordered]@{
+        '(?<=<VersionPrefix>)[^<]+' = $Version
+        '(?<=<AssemblyVersion>)[^<]+' = "$Version.0"
+        '(?<=<FileVersion>)[^<]+' = "$Version.0"
+        '(?<=<InformationalVersion>)[^<]+' = $informational
     }
-    $updated = [regex]::Replace($propsContent, $entry.Key, [string]$entry.Value, 1)
-    $propsContent = $updated
-}
-
-$cargoPath = Join-Path $repoRoot 'Cargo.toml'
-$cargoContent = $null
-if (Test-Path -LiteralPath $cargoPath -PathType Leaf) {
-    # The native workspace carries the full version, prerelease part included.
-    $cargoContent = Get-Content -LiteralPath $cargoPath -Raw
-    $cargoPattern = '(?m)(?<=^\[workspace\.package\]\r?\nversion = ")[^"]+'
-    if (-not [regex]::IsMatch($cargoContent, $cargoPattern)) {
-        throw 'Cargo.toml is missing the [workspace.package] version line.'
+    foreach ($entry in $replacements.GetEnumerator()) {
+        if (-not [regex]::IsMatch($propsContent, $entry.Key)) {
+            throw "Directory.Build.props is missing the expected version element for '$($entry.Key)'."
+        }
+        $propsContent = [regex]::Replace($propsContent, $entry.Key, [string]$entry.Value, 1)
     }
-    $cargoContent = [regex]::Replace($cargoContent, $cargoPattern, $informational, 1)
 }
 
-if ($PSCmdlet.ShouldProcess("$versionPath and $propsPath", "set DualLink version to $informational")) {
+$targets = @($versionPath, $cargoPath)
+if ($null -ne $propsContent) {
+    $targets += $propsPath
+}
+if ($PSCmdlet.ShouldProcess(($targets -join ', '), "set DualLink version to $informational")) {
     $Version | Set-Content -LiteralPath $versionPath -Encoding utf8
-    ($propsContent.TrimEnd() + "`n") | Set-Content -LiteralPath $propsPath -Encoding utf8 -NoNewline
-    if ($null -ne $cargoContent) {
-        $cargoContent | Set-Content -LiteralPath $cargoPath -Encoding utf8 -NoNewline
+    $cargoContent | Set-Content -LiteralPath $cargoPath -Encoding utf8 -NoNewline
+    if ($null -ne $propsContent) {
+        ($propsContent.TrimEnd() + "`n") | Set-Content -LiteralPath $propsPath -Encoding utf8 -NoNewline
     }
 }
 
 Write-Host "DualLink version: $informational"
-Write-Host 'Run build.ps1 with the matching -Stage value before packaging.'
+Write-Host 'Run tools/Package-Native.ps1 to build and package DualLink.'

@@ -15,23 +15,28 @@ jobs:
       - uses: actions/checkout@v7
       - name: Validate tag and version metadata
         shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          $tag = "${{ github.ref_name }}"
-          $props = [xml](Get-Content -Raw -LiteralPath "Directory.Build.props")
-          $informational = [string]$props.Project.PropertyGroup.InformationalVersion
+          $tag = $env:TAG
+          $cargoToml = Get-Content -Raw -LiteralPath "Cargo.toml"
+          if ($cargoToml -notmatch '(?m)^\[workspace\.package\]\r?\n(?:(?!\[)[^\r\n]*\r?\n)*?version\s*=\s*"(?<version>[^"]+)"') {
+            throw "Cargo.toml is missing [workspace.package] version."
+          }
+          $cargoVersion = $Matches.version
           $numeric = (Get-Content -Raw -LiteralPath "VERSION").Trim()
 
-          if ($tag -match '^v(?<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-(?:alpha|beta|rc|dev)\.[1-9]\d*)$') {
-            if ($informational -ne $Matches.version) {
-              throw "Development tag $tag does not match InformationalVersion $informational."
+          if ($tag -match '^v(?<version>(?<numeric>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))-(?:alpha|beta|rc|dev)\.[1-9]\d*)$') {
+            if ($cargoVersion -ne $Matches.version -or $numeric -ne $Matches.numeric) {
+              throw "Development tag $tag does not match Cargo.toml ($cargoVersion) and VERSION ($numeric)."
             }
             "Development checkpoint validated. No GitHub Release is created by this workflow."
             exit 0
           }
 
           if ($tag -match '^v(?<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$') {
-            if ($numeric -ne $Matches.version -or $informational -ne $Matches.version) {
-              throw "Stable tag $tag does not match VERSION ($numeric) and InformationalVersion ($informational)."
+            if ($numeric -ne $Matches.version -or $cargoVersion -ne $Matches.version) {
+              throw "Stable tag $tag does not match VERSION ($numeric) and Cargo.toml ($cargoVersion)."
             }
             "Stable version identity validated. Publishing still requires the manual release gate."
             exit 0
