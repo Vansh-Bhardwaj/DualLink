@@ -6,7 +6,7 @@
 //! is left pointing at a listener that is no longer there.
 
 use crate::procs::{self, Processes, Table};
-use duallink_core::nat::{Nat, Verdict};
+use duallink_core::nat::{Nat, Outgoing, Verdict};
 use duallink_core::packet::{self, UDP};
 use duallink_core::router::{PortWatcher, is_local};
 use duallink_core::{Config, Scope};
@@ -274,17 +274,24 @@ fn handle(
 
     if let Some(v4) = packet::parse_v4(frame) {
         if v4.is_tcp() {
-            let verdict = shared.nat.lock().unwrap().outgoing(frame, &v4, now, |v4| {
-                // The service's own connections, made for connections it took over, aren't counted.
-                if shared.own_ports.lock().unwrap().contains(&v4.source.port()) {
-                    return false;
+            let outgoing = shared.nat.lock().unwrap().outgoing(frame, &v4);
+            return match outgoing {
+                Outgoing::Decided(verdict) => verdict,
+                Outgoing::NewConnection => {
+                    // The service's own connections, made for connections it took over, aren't counted.
+                    if shared.own_ports.lock().unwrap().contains(&v4.source.port()) {
+                        return Verdict::Pass;
+                    }
+                    let take = !is_local(*v4.destination.ip()) && covers(Table::Tcp4, v4.source.port());
+                    let counter = if take { &shared.routed } else { &shared.bypassed };
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    if take {
+                        shared.nat.lock().unwrap().take_over(frame, &v4, now)
+                    } else {
+                        Verdict::Pass
+                    }
                 }
-                let take = !is_local(*v4.destination.ip()) && covers(Table::Tcp4, v4.source.port());
-                let counter = if take { &shared.routed } else { &shared.bypassed };
-                counter.fetch_add(1, Ordering::Relaxed);
-                take
-            });
-            return verdict;
+            };
         }
         if v4.protocol == UDP && v4.destination.port() == QUIC_PORT && policy.steer_quic && !is_local(*v4.destination.ip()) {
             let key = (Table::Udp4, v4.source.port());
