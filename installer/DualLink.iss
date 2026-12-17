@@ -155,7 +155,7 @@ begin
     Exec(Service, '--uninstall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
-{ Pre-create {commonappdata}\DualLink with a protected DACL before DualLinkService.exe --install
+{ Pre-create the ProgramData\DualLink folder with a protected DACL before DualLinkService.exe --install
   starts, and safely remove the legacy DualLink 4 Recovery directory without following reparse points. }
 procedure CurStepChanged(CurStep: TSetupStep);
 var
@@ -189,7 +189,7 @@ begin
 end;
 
 { Opening at sign-in is a per-user choice made in the app; remove it with the app.
-  Also remove {commonappdata}\DualLink safely without following reparse points. }
+  Also remove the ProgramData\DualLink folder safely without following reparse points. }
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then
