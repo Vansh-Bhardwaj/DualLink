@@ -32,6 +32,7 @@ fn main() {
     let headless = std::env::args().any(|a| a.starts_with("--snap") || a.starts_with("--tree") || a.starts_with("--script"));
     let background = std::env::args().any(|a| a == "--background");
     let mut ui = Ui::default();
+    ui.visible = !background;
     ui.prefs = prefs::Prefs::load();
     ui.autostart = prefs::autostart::enabled();
     let mut app = rune::App::new(spec)
@@ -41,7 +42,9 @@ fn main() {
         // Closing hides the window while DualLink stays in the notification area, unless the
         // user turned that off.
         .on_close(|ui, tx| {
-            if !ui.prefs.keep_in_tray {
+            if ui.prefs.keep_in_tray {
+                ui.set_visible(false);
+            } else {
                 tx.quit();
             }
         })

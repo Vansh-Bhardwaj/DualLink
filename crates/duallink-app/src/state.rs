@@ -5,12 +5,16 @@ use crate::client::Client;
 use duallink_core::{Config, EngineState, LinkChoice, LinkStatus, Status};
 use rune::Waker;
 use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// How many one-second samples the speed graph keeps.
 pub const HISTORY: usize = 60;
 pub const CAPS_MBPS: [u32; 9] = [0, 5, 10, 25, 50, 100, 250, 500, 1000];
+const LOG_TAIL_CHUNK: usize = 16 * 1024;
 
 /// Bytes down and up per link id, as last reported.
 type Counters = HashMap<String, (u64, u64)>;
@@ -39,6 +43,8 @@ pub enum Page {
 
 pub struct Ui {
     pub page: Page,
+    /// Whether the desktop window is currently shown (false when hidden in the tray).
+    pub visible: bool,
     /// The window's width in points, for fitting the layout to it.
     pub width: f32,
     pub prefs: crate::prefs::Prefs,
@@ -70,10 +76,50 @@ pub struct Ui {
     pub flow: crate::flow::Flow,
     previous: Option<(u64, Counters)>,
     sent: u64,
-    changes: Option<Sender<(u64, Config)>>,
+    last_wanted: Vec<String>,
+    changes: Option<Sender<ServiceCommand>>,
     reports: Option<Receiver<Report>>,
-    wanted: Option<Sender<Vec<String>>>,
+    watch: Option<Sender<WatchEvent>>,
     app_news: Option<Receiver<AppNews>>,
+}
+
+/// Commands sent from the UI to the service-polling thread.
+enum ServiceCommand {
+    Apply(u64, Config),
+    ToggleEnabled(u64),
+    SetVisible(bool),
+}
+
+/// Which background sweeps the program-watching thread should run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WatchInterest {
+    pub visible: bool,
+    pub page: Page,
+    pub offline: bool,
+}
+
+impl WatchInterest {
+    pub(crate) fn should_poll_programs(self) -> bool {
+        self.visible && self.page == Page::Programs
+    }
+
+    pub(crate) fn should_poll_log(self) -> bool {
+        self.visible && self.page == Page::Activity
+    }
+
+    pub(crate) fn should_poll_links(self) -> bool {
+        self.visible && self.offline
+    }
+
+    pub(crate) fn any_active(self) -> bool {
+        self.should_poll_programs() || self.should_poll_log() || self.should_poll_links()
+    }
+}
+
+/// Updates sent from the UI to the program-watching thread.
+enum WatchEvent {
+    Interest(WatchInterest),
+    Wanted(Vec<String>),
 }
 
 /// What the program-watching thread found.
@@ -88,6 +134,7 @@ impl Default for Ui {
     fn default() -> Self {
         Ui {
             page: Page::Overview,
+            visible: true,
             width: 1000.0,
             prefs: crate::prefs::Prefs::default(),
             autostart: false,
@@ -106,39 +153,124 @@ impl Default for Ui {
             flow: crate::flow::Flow::default(),
             previous: None,
             sent: 0,
+            last_wanted: Vec::new(),
             changes: None,
             reports: None,
-            wanted: None,
+            watch: None,
             app_news: None,
         }
     }
 }
 
 impl Ui {
-    /// Starts the thread that asks the service how things are every second and passes on
+    /// Starts the thread that asks the service how things are while visible and passes on
     /// the user's changes. `wake` redraws the window when there is news.
     pub fn connect(&mut self, wake: Waker) {
         let wake2 = wake.clone();
-        let (change_tx, change_rx) = mpsc::channel::<(u64, Config)>();
+        let (change_tx, change_rx) = mpsc::channel::<ServiceCommand>();
         let (report_tx, report_rx) = mpsc::channel();
         self.changes = Some(change_tx);
         self.reports = Some(report_rx);
+        let initial_visible = self.visible;
         std::thread::spawn(move || {
             let mut client = Client::default();
             let mut seen = 0;
+            let mut visible = initial_visible;
+            let mut last_reported: Option<(u64, Result<Status, String>)> = None;
+            let mut poll_now = initial_visible;
             loop {
-                let result = match change_rx.recv_timeout(Duration::from_secs(1)) {
-                    Ok(mut change) => {
-                        // Only the newest of a burst of changes matters.
-                        while let Ok(newer) = change_rx.try_recv() {
-                            change = newer;
+                let (is_poll, result) = if poll_now {
+                    poll_now = false;
+                    (false, client.status())
+                } else {
+                    let received = if visible {
+                        match change_rx.recv_timeout(Duration::from_secs(1)) {
+                            Ok(cmd) => Some(cmd),
+                            Err(RecvTimeoutError::Timeout) => None,
+                            Err(RecvTimeoutError::Disconnected) => return,
                         }
-                        seen = change.0;
-                        client.apply(change.1)
+                    } else {
+                        match change_rx.recv() {
+                            Ok(cmd) => Some(cmd),
+                            Err(_) => return,
+                        }
+                    };
+                    match received {
+                        Some(ServiceCommand::Apply(mut change_seen, mut config)) => {
+                            // Only the newest of a burst of Apply changes matters, without
+                            // dropping SetVisible or ToggleEnabled commands.
+                            let mut pending_cmd = None;
+                            while let Ok(next) = change_rx.try_recv() {
+                                match next {
+                                    ServiceCommand::Apply(s, c) => {
+                                        change_seen = s;
+                                        config = c;
+                                    }
+                                    other => {
+                                        pending_cmd = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                            seen = change_seen;
+                            let res = client.apply(config);
+                            if let Some(other) = pending_cmd {
+                                match other {
+                                    ServiceCommand::SetVisible(v) => {
+                                        if v && !visible {
+                                            poll_now = true;
+                                        }
+                                        visible = v;
+                                    }
+                                    ServiceCommand::ToggleEnabled(toggle_seen) => {
+                                        seen = toggle_seen;
+                                        let toggled = match res {
+                                            Ok(status) => {
+                                                let mut next_cfg = status.config;
+                                                next_cfg.enabled = !next_cfg.enabled;
+                                                client.apply(next_cfg)
+                                            }
+                                            Err(problem) => Err(problem),
+                                        };
+                                        last_reported = Some((seen, toggled.clone()));
+                                        if report_tx.send(Report { seen, result: toggled }).is_err() {
+                                            return;
+                                        }
+                                        wake();
+                                        continue;
+                                    }
+                                    ServiceCommand::Apply(_, _) => unreachable!(),
+                                }
+                            }
+                            (false, res)
+                        }
+                        Some(ServiceCommand::ToggleEnabled(change_seen)) => {
+                            seen = change_seen;
+                            let res = match client.status() {
+                                Ok(status) => {
+                                    let mut config = status.config;
+                                    config.enabled = !config.enabled;
+                                    client.apply(config)
+                                }
+                                Err(problem) => Err(problem),
+                            };
+                            (false, res)
+                        }
+                        Some(ServiceCommand::SetVisible(next_visible)) => {
+                            let reopened = next_visible && !visible;
+                            visible = next_visible;
+                            if !reopened {
+                                continue;
+                            }
+                            (false, client.status())
+                        }
+                        None => (true, client.status()),
                     }
-                    Err(RecvTimeoutError::Timeout) => client.status(),
-                    Err(RecvTimeoutError::Disconnected) => return,
                 };
+                if is_poll && !poll_should_notify(last_reported.as_ref(), seen, &result) {
+                    continue;
+                }
+                last_reported = Some((seen, result.clone()));
                 if report_tx.send(Report { seen, result }).is_err() {
                     return;
                 }
@@ -148,44 +280,155 @@ impl Ui {
         self.watch_programs(wake2);
     }
 
-    /// Starts the thread that reads program names and icons, and every few seconds looks for
-    /// programs open on screen, so they can be offered with a click.
+    /// Starts the thread that reads program names and icons, recent log lines, and offline
+    /// adapter info only when the window is visible and the relevant view needs them.
     fn watch_programs(&mut self, wake: Waker) {
-        let (wanted_tx, wanted_rx) = mpsc::channel::<Vec<String>>();
+        let (watch_tx, watch_rx) = mpsc::channel::<WatchEvent>();
         let (news_tx, news_rx) = mpsc::channel();
-        self.wanted = Some(wanted_tx);
+        self.watch = Some(watch_tx);
         self.app_news = Some(news_rx);
-        let _ = self.wanted.as_ref().map(|w| w.send(self.listed_paths()));
+        self.last_wanted = self.listed_paths();
+        let initial_interest = self.watch_interest();
+        let initial_wanted = self.last_wanted.clone();
         std::thread::spawn(move || {
             let mut known = std::collections::HashSet::new();
-            let mut wanted: Vec<String> = Vec::new();
+            let mut interest = initial_interest;
+            let mut wanted = initial_wanted;
+            let mut log_reader = LogTailReader::default();
+            let mut last_open: Option<Vec<String>> = None;
+            let mut last_log: Option<Vec<String>> = None;
+            let mut last_links: Option<Vec<duallink_core::LinkInfo>> = None;
             loop {
-                let open = apps::open_now();
-                let lower: Vec<String> = open.iter().map(|p| p.to_lowercase()).collect();
                 let mut fresh = false;
-                for path in open.iter().chain(wanted.iter()) {
-                    if known.insert(path.to_lowercase()) {
-                        fresh |= news_tx.send(AppNews::Info(AppInfo::read(path))).is_ok();
+                if interest.visible {
+                    for path in &wanted {
+                        if known.insert(path.to_lowercase()) {
+                            if news_tx.send(AppNews::Info(AppInfo::read(path))).is_err() {
+                                return;
+                            }
+                            fresh = true;
+                        }
                     }
                 }
-                if news_tx.send(AppNews::OpenNow(lower)).is_err() || news_tx.send(AppNews::Log(log_tail(40))).is_err()
-                    || news_tx.send(AppNews::Links(duallink_core::links::discover().unwrap_or_default())).is_err()
+                if interest.should_poll_programs() {
+                    let open = apps::open_now();
+                    let lower: Vec<String> = open.iter().map(|p| p.to_lowercase()).collect();
+                    for path in &open {
+                        if known.insert(path.to_lowercase()) {
+                            if news_tx.send(AppNews::Info(AppInfo::read(path))).is_err() {
+                                return;
+                            }
+                            fresh = true;
+                        }
+                    }
+                    if last_open.as_ref() != Some(&lower) {
+                        last_open = Some(lower.clone());
+                        if news_tx.send(AppNews::OpenNow(lower)).is_err() {
+                            return;
+                        }
+                        fresh = true;
+                    }
+                }
+                if interest.should_poll_log()
+                    && let Some(lines) = log_reader.read_if_changed(40)
+                    && last_log.as_ref() != Some(&lines)
                 {
-                    return;
+                    last_log = Some(lines.clone());
+                    if news_tx.send(AppNews::Log(lines)).is_err() {
+                        return;
+                    }
+                    fresh = true;
+                }
+                if interest.should_poll_links() {
+                    let found = duallink_core::links::discover().unwrap_or_default();
+                    if last_links.as_ref() != Some(&found) {
+                        last_links = Some(found.clone());
+                        if news_tx.send(AppNews::Links(found)).is_err() {
+                            return;
+                        }
+                        fresh = true;
+                    }
                 }
                 if fresh {
                     wake();
                 }
-                match wanted_rx.recv_timeout(Duration::from_secs(4)) {
-                    Ok(list) => wanted = list,
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => return,
-                }
-                while let Ok(list) = wanted_rx.try_recv() {
-                    wanted = list;
+                let first = if interest.any_active() {
+                    match watch_rx.recv_timeout(Duration::from_secs(4)) {
+                        Ok(event) => Some(event),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                } else {
+                    match watch_rx.recv() {
+                        Ok(event) => Some(event),
+                        Err(_) => return,
+                    }
+                };
+                if let Some(event) = first {
+                    match event {
+                        WatchEvent::Interest(next) => interest = next,
+                        WatchEvent::Wanted(list) => wanted = list,
+                    }
+                    while let Ok(next) = watch_rx.try_recv() {
+                        match next {
+                            WatchEvent::Interest(next) => interest = next,
+                            WatchEvent::Wanted(list) => wanted = list,
+                        }
+                    }
                 }
             }
         });
+    }
+
+    pub(crate) fn watch_interest(&self) -> WatchInterest {
+        WatchInterest { visible: self.visible, page: self.page, offline: self.offline.is_some() }
+    }
+
+    fn notify_watch_interest(&self) {
+        if let Some(watch) = &self.watch {
+            let _ = watch.send(WatchEvent::Interest(self.watch_interest()));
+        }
+    }
+
+    fn sync_wanted(&mut self) {
+        let paths = self.listed_paths();
+        if paths != self.last_wanted {
+            self.last_wanted = paths.clone();
+            if let Some(watch) = &self.watch {
+                let _ = watch.send(WatchEvent::Wanted(paths));
+            }
+        }
+    }
+
+    /// Switches the active page and wakes the background watcher if needed.
+    pub fn set_page(&mut self, page: Page) {
+        if self.page != page {
+            self.page = page;
+            self.notify_watch_interest();
+        }
+    }
+
+    /// Updates whether the desktop window is shown and pauses or resumes background polling.
+    pub fn set_visible(&mut self, visible: bool) {
+        if self.visible != visible {
+            self.visible = visible;
+            if let Some(changes) = &self.changes {
+                let _ = changes.send(ServiceCommand::SetVisible(visible));
+            }
+            self.notify_watch_interest();
+        }
+    }
+
+    /// Refreshes status from the service and flips combining on or off, so tray toggles never
+    /// rely on stale cached state while hidden.
+    pub fn toggle_combining(&mut self) {
+        self.sent += 1;
+        self.refused = None;
+        if let Some(changes) = &self.changes {
+            let _ = changes.send(ServiceCommand::ToggleEnabled(self.sent));
+        } else {
+            self.config.enabled = !self.config.enabled;
+        }
     }
 
     /// The listed programs given as full paths: the ones whose icons can be read without
@@ -217,76 +460,148 @@ impl Ui {
 
     /// Takes in everything the service has reported since the last frame.
     pub fn absorb(&mut self) -> bool {
-        let Some(reports) = &self.reports else { return false };
-        let pending: Vec<Report> = reports.try_iter().collect();
-        let mut changed = !pending.is_empty();
+        let pending: Vec<Report> = self.reports.as_ref().map(|r| r.try_iter().collect()).unwrap_or_default();
+        let mut changed = false;
         for report in pending {
-            self.take(report);
+            changed |= self.take(report);
         }
         let news: Vec<AppNews> = self.app_news.as_ref().map(|n| n.try_iter().collect()).unwrap_or_default();
         for item in news {
             changed |= match item {
                 AppNews::Info(app) => self.apps.insert(app.path.clone(), app).is_none(),
-                AppNews::OpenNow(open) => std::mem::replace(&mut self.open_now, open.clone()) != open,
-                AppNews::Log(lines) => std::mem::replace(&mut self.log, lines.clone()) != lines,
+                AppNews::OpenNow(open) => {
+                    if self.open_now != open {
+                        self.open_now = open;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                AppNews::Log(lines) => {
+                    if self.log != lines {
+                        self.log = lines;
+                        true
+                    } else {
+                        false
+                    }
+                }
                 AppNews::Links(found) => {
                     let local: Vec<LinkStatus> = found.into_iter().map(|info| idle_link(&self.config, info)).collect();
-                    std::mem::replace(&mut self.local, local.clone()) != local
+                    if self.local != local {
+                        self.local = local;
+                        true
+                    } else {
+                        false
+                    }
                 }
             };
         }
         changed
     }
 
-    pub fn take(&mut self, report: Report) {
-        match report.result {
+    pub fn take(&mut self, report: Report) -> bool {
+        let was_offline = self.offline.is_some();
+        let changed = match report.result {
             Ok(status) => {
-                self.offline = None;
-                self.measure(&status);
+                let offline_changed = self.offline.take().is_some();
+                let same_visible = self.status.as_ref().is_some_and(|prev| status_visible_eq(prev, &status));
+                let mut config_changed = false;
+                let mut refused_changed = false;
                 // While a change of ours is still on its way, the service's copy is older than ours.
                 if report.seen == self.sent {
-                    self.config = status.config.clone();
-                    self.refused = None;
+                    if self.config != status.config {
+                        self.config = status.config.clone();
+                        config_changed = true;
+                    }
+                    refused_changed = self.refused.take().is_some();
                 }
+                let has_nonzero_speed = self.speeds.values().any(|s| s.down != 0.0 || s.up != 0.0);
+                let idle_no_op = status.state == EngineState::Off
+                    && same_visible
+                    && !offline_changed
+                    && !config_changed
+                    && !refused_changed
+                    && !has_nonzero_speed;
+                let measured_change = if idle_no_op {
+                    // Keep the baseline timestamp fresh without emitting empty samples.
+                    let now: Counters =
+                        status.links.iter().map(|l| (l.info.id.clone(), (l.downloaded, l.uploaded))).collect();
+                    self.previous = Some((status.uptime_ms, now));
+                    false
+                } else {
+                    self.measure(&status)
+                };
                 self.status = Some(status);
+                if config_changed {
+                    self.sync_wanted();
+                }
+                offline_changed || !same_visible || config_changed || refused_changed || measured_change
             }
             Err(problem) if problem == crate::client::NOT_RUNNING => {
+                let offline_changed = self.offline.as_deref() != Some(problem.as_str());
+                let speeds_changed = !self.speeds.is_empty();
                 self.offline = Some(problem);
                 self.speeds.clear();
                 self.previous = None;
+                offline_changed || speeds_changed
             }
             Err(problem) => {
                 // The service is there but said no: go back to what it has.
+                let refused_changed = self.refused.as_deref() != Some(problem.as_str());
                 self.refused = Some(problem);
                 self.sent = report.seen;
+                refused_changed
             }
+        };
+        if self.offline.is_some() != was_offline {
+            self.notify_watch_interest();
         }
+        changed
     }
 
     /// Turns the byte counters of two reports into speeds and adds a point to the graph.
-    fn measure(&mut self, status: &Status) {
+    /// Returns whether visible speeds or history changed.
+    fn measure(&mut self, status: &Status) -> bool {
         let now: HashMap<String, (u64, u64)> =
             status.links.iter().map(|l| (l.info.id.clone(), (l.downloaded, l.uploaded))).collect();
+        let mut changed = false;
         if let Some((then_ms, then)) = &self.previous {
             let elapsed = status.uptime_ms.saturating_sub(*then_ms) as f32 / 1000.0;
             if elapsed < 0.2 {
-                return; // two reports in quick succession: keep the earlier baseline
+                if status.state == EngineState::Off && self.speeds.values().any(|s| s.down != 0.0 || s.up != 0.0) {
+                    self.speeds.clear();
+                    return true;
+                }
+                return false; // two reports in quick succession: keep the earlier baseline
             }
-            self.speeds.clear();
+            let mut next_speeds = HashMap::with_capacity(now.len());
             for (id, (down, up)) in &now {
                 let (old_down, old_up) = then.get(id).copied().unwrap_or((*down, *up));
                 let mbps = |new: u64, old: u64| new.saturating_sub(old) as f32 * 8.0 / 1_000_000.0 / elapsed;
-                self.speeds.insert(id.clone(), Speed { down: mbps(*down, old_down), up: mbps(*up, old_up) });
+                next_speeds.insert(id.clone(), Speed { down: mbps(*down, old_down), up: mbps(*up, old_up) });
+            }
+            if self.speeds != next_speeds {
+                self.speeds = next_speeds;
+                changed = true;
             }
             let sample: Vec<(String, f32)> =
                 status.links.iter().map(|l| (l.info.id.clone(), self.speeds.get(&l.info.id).map_or(0.0, |s| s.down))).collect();
-            self.peak = self.peak.max(sample.iter().map(|(_, v)| v).sum());
-            self.history.push_back(sample);
-            while self.history.len() > HISTORY {
-                self.history.pop_front();
+            let total_down: f32 = sample.iter().map(|(_, v)| *v).sum();
+            let next_peak = self.peak.max(total_down);
+            if next_peak != self.peak {
+                self.peak = next_peak;
+                changed = true;
+            }
+            if status.state == EngineState::On || total_down > 0.0 {
+                self.history.push_back(sample);
+                while self.history.len() > HISTORY {
+                    self.history.pop_front();
+                }
+                changed = true;
             }
         }
         self.previous = Some((status.uptime_ms, now));
+        changed
     }
 
     /// Sends the user's configuration to the service.
@@ -294,11 +609,9 @@ impl Ui {
         self.sent += 1;
         self.refused = None;
         if let Some(changes) = &self.changes {
-            let _ = changes.send((self.sent, self.config.clone()));
+            let _ = changes.send(ServiceCommand::Apply(self.sent, self.config.clone()));
         }
-        if let Some(wanted) = &self.wanted {
-            let _ = wanted.send(self.listed_paths());
-        }
+        self.sync_wanted();
     }
 
     /// The connections to show: the service's, or while it can't be reached, the ones this PC has.
@@ -405,12 +718,128 @@ pub fn idle_link(config: &Config, info: duallink_core::LinkInfo) -> LinkStatus {
     }
 }
 
+/// Compares all displayed fields of two status snapshots, ignoring `uptime_ms`.
+fn status_visible_eq(a: &Status, b: &Status) -> bool {
+    a.version == b.version
+        && a.state == b.state
+        && a.problem == b.problem
+        && a.config == b.config
+        && a.links == b.links
+        && a.active_connections == b.active_connections
+        && a.routed_connections == b.routed_connections
+        && a.bypassed_connections == b.bypassed_connections
+}
+
+/// Returns whether a periodic status poll should be sent to the UI and wake its event loop.
+fn poll_should_notify(last: Option<&(u64, Result<Status, String>)>, seen: u64, next: &Result<Status, String>) -> bool {
+    let Some((last_seen, prev)) = last else { return true };
+    if *last_seen != seen {
+        return true;
+    }
+    match (prev, next) {
+        (Ok(a), Ok(b)) => !(b.state == EngineState::Off && status_visible_eq(a, b)),
+        (Err(a), Err(b)) => a != b,
+        _ => true,
+    }
+}
+
+fn service_log_path() -> PathBuf {
+    let base = std::env::var_os("ProgramData").map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
+    base.join("DualLink").join("service.log")
+}
+
+/// Reads the last `count` non-empty lines of `path` by seeking from the end in bounded chunks,
+/// returning `(lines, bytes_read)`.
+fn read_log_tail_from_path(path: &Path, count: usize, initial_chunk: usize) -> std::io::Result<(Vec<String>, u64)> {
+    if count == 0 {
+        return Ok((Vec::new(), 0));
+    }
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len == 0 {
+        return Ok((Vec::new(), 0));
+    }
+    let mut chunk_size = (initial_chunk.max(1)) as u64;
+    let mut total_read = 0u64;
+    let mut buf = Vec::new();
+    loop {
+        let read_len = file_len.min(chunk_size);
+        let start = file_len - read_len;
+        file.seek(SeekFrom::Start(start))?;
+        buf.clear();
+        buf.reserve(read_len as usize);
+        let n = file.by_ref().take(read_len).read_to_end(&mut buf)?;
+        total_read += n as u64;
+        let slice = if start > 0 {
+            match buf.iter().position(|&b| b == b'\n') {
+                Some(pos) => &buf[pos + 1..],
+                None => &[],
+            }
+        } else {
+            &buf[..]
+        };
+        let text = String::from_utf8_lossy(slice);
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        if start == 0 || lines.len() >= count {
+            let tail = lines[lines.len().saturating_sub(count)..].iter().map(|l| (*l).to_string()).collect();
+            return Ok((tail, total_read));
+        }
+        chunk_size = chunk_size.saturating_mul(2);
+    }
+}
+
+/// Caches file length and modification time so unchanged logs perform zero reads.
+#[derive(Default)]
+struct LogTailReader {
+    last_stamp: Option<(u64, Option<SystemTime>)>,
+    last_lines: Vec<String>,
+}
+
+impl LogTailReader {
+    fn read_if_changed(&mut self, count: usize) -> Option<Vec<String>> {
+        let path = service_log_path();
+        let Ok(meta) = std::fs::metadata(&path) else {
+            if self.last_stamp.take().is_some() || !self.last_lines.is_empty() {
+                self.last_lines.clear();
+                return Some(Vec::new());
+            }
+            return None;
+        };
+        let stamp = (meta.len(), meta.modified().ok());
+        if self.last_stamp == Some(stamp) {
+            return None;
+        }
+        let lines = log_tail(count);
+        self.last_stamp = Some(stamp);
+        self.last_lines = lines.clone();
+        Some(lines)
+    }
+
+    #[cfg(test)]
+    fn read_path_if_changed(&mut self, path: &Path, count: usize) -> Option<(Vec<String>, u64)> {
+        let Ok(meta) = std::fs::metadata(path) else {
+            if self.last_stamp.take().is_some() || !self.last_lines.is_empty() {
+                self.last_lines.clear();
+                return Some((Vec::new(), 0));
+            }
+            return None;
+        };
+        let stamp = (meta.len(), meta.modified().ok());
+        if self.last_stamp == Some(stamp) {
+            return None;
+        }
+        let Ok((lines, bytes_read)) = read_log_tail_from_path(path, count, LOG_TAIL_CHUNK) else {
+            return None;
+        };
+        self.last_stamp = Some(stamp);
+        self.last_lines = lines.clone();
+        Some((lines, bytes_read))
+    }
+}
+
 /// The last `count` lines of the service's log, oldest first.
 pub fn log_tail(count: usize) -> Vec<String> {
-    let base = std::env::var_os("ProgramData").map_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"), std::path::PathBuf::from);
-    let Ok(text) = std::fs::read_to_string(base.join("DualLink").join("service.log")) else { return Vec::new() };
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    lines[lines.len().saturating_sub(count)..].iter().map(|l| l.to_string()).collect()
+    read_log_tail_from_path(&service_log_path(), count, LOG_TAIL_CHUNK).map_or_else(|_| Vec::new(), |(lines, _)| lines)
 }
 
 /// The next speed cap up or down from `current` in [`CAPS_MBPS`].
@@ -522,5 +951,260 @@ mod tests {
         assert_eq!(step_cap(50, false), 25);
         assert_eq!(step_cap(5, false), 5);
         assert_eq!(step_cap(0, true), 0);
+    }
+
+    fn reference_log_tail(text: &str, count: usize) -> Vec<String> {
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        lines[lines.len().saturating_sub(count)..].iter().map(|l| (*l).to_string()).collect()
+    }
+
+    fn temp_log_path(name: &str) -> PathBuf {
+        let unique = format!("duallink-test-{name}-{}-{:?}.log", std::process::id(), std::thread::current().id());
+        std::env::temp_dir().join(unique)
+    }
+
+    #[test]
+    fn log_tail_matches_reference_across_empty_small_blank_large_and_rotated_files() {
+        let path = temp_log_path("tail-cases");
+
+        // Empty file.
+        std::fs::write(&path, "").unwrap();
+        let (lines, bytes) = read_log_tail_from_path(&path, 40, LOG_TAIL_CHUNK).unwrap();
+        assert!(lines.is_empty());
+        assert_eq!(bytes, 0);
+
+        // Small file with blank/whitespace lines and CRLF.
+        let small = "\r\n  \r\nfirst line\r\n\t\r\nsecond line\n   \nthird line\n";
+        std::fs::write(&path, small).unwrap();
+        let (lines, _) = read_log_tail_from_path(&path, 40, LOG_TAIL_CHUNK).unwrap();
+        assert_eq!(lines, reference_log_tail(small, 40));
+
+        // 1 MiB file: must match full-file reference while reading only the 16 KiB tail.
+        let mut large = String::with_capacity(1_400_000);
+        for i in 0..20_000 {
+            large.push_str(&format!("2026-12-17 08:00:00Z event #{i:05} status=ok payload=αβγδε\n"));
+        }
+        assert!(large.len() > 1024 * 1024);
+        std::fs::write(&path, &large).unwrap();
+        let (lines, bytes_read) = read_log_tail_from_path(&path, 40, LOG_TAIL_CHUNK).unwrap();
+        assert_eq!(lines, reference_log_tail(&large, 40));
+        assert_eq!(lines.len(), 40);
+        assert_eq!(bytes_read, LOG_TAIL_CHUNK as u64, "must read only the trailing 16 KiB chunk");
+
+        // File with >16 KiB of trailing blank lines must expand chunk and still match reference.
+        let mut padded = String::from("line-a\nline-b\n");
+        padded.push_str(&"   \n".repeat(5_000));
+        padded.push_str("line-c\n");
+        std::fs::write(&path, &padded).unwrap();
+        let (lines, _) = read_log_tail_from_path(&path, 3, LOG_TAIL_CHUNK).unwrap();
+        assert_eq!(lines, reference_log_tail(&padded, 3));
+
+        // LogTailReader caches unchanged metadata and handles rotation when file shrinks.
+        let mut reader = LogTailReader::default();
+        std::fs::write(&path, &large).unwrap();
+        let (first, first_bytes) = reader.read_path_if_changed(&path, 40).expect("initial read");
+        assert_eq!(first, reference_log_tail(&large, 40));
+        assert_eq!(first_bytes, LOG_TAIL_CHUNK as u64);
+        assert!(reader.read_path_if_changed(&path, 40).is_none(), "unchanged file must skip read");
+
+        // Rotate: replace 1 MiB file with a fresh small file.
+        let rotated = "2026-12-17 09:00:00Z rotated fresh log\n";
+        std::fs::write(&path, rotated).unwrap();
+        let (after_rotate, _) = reader.read_path_if_changed(&path, 40).expect("rotation must re-read");
+        assert_eq!(after_rotate, vec!["2026-12-17 09:00:00Z rotated fresh log"]);
+
+        // Deleted file resets cleanly.
+        let _ = std::fs::remove_file(&path);
+        let (after_delete, _) = reader.read_path_if_changed(&path, 40).expect("deletion must clear");
+        assert!(after_delete.is_empty());
+        assert!(reader.read_path_if_changed(&path, 40).is_none());
+    }
+
+    #[test]
+    fn absorb_skips_idle_uptime_only_ticks_and_detects_all_visible_changes() {
+        let mut ui = Ui::default();
+        let (report_tx, report_rx) = mpsc::channel();
+        let (news_tx, news_rx) = mpsc::channel();
+        ui.reports = Some(report_rx);
+        ui.app_news = Some(news_rx);
+
+        // Initial idle report is a visible change.
+        report_tx.send(report(0, 1_000, vec![link("a", 0)], Config::default())).unwrap();
+        assert!(ui.absorb());
+
+        // Consecutive idle reports differing only in uptime_ms must return false.
+        report_tx.send(report(0, 2_000, vec![link("a", 0)], Config::default())).unwrap();
+        assert!(!ui.absorb());
+        report_tx.send(report(0, 3_000, vec![link("a", 0)], Config::default())).unwrap();
+        assert!(!ui.absorb());
+
+        // Changing state returns true; while On, consecutive ticks continue 1 Hz updates.
+        report_tx
+            .send(Report {
+                seen: 0,
+                result: Ok(Status { state: EngineState::On, uptime_ms: 4_000, links: vec![link("a", 0)], ..Status::default() }),
+            })
+            .unwrap();
+        assert!(ui.absorb());
+        report_tx
+            .send(Report {
+                seen: 0,
+                result: Ok(Status { state: EngineState::On, uptime_ms: 5_000, links: vec![link("a", 0)], ..Status::default() }),
+            })
+            .unwrap();
+        assert!(ui.absorb());
+        assert!(!ui.history.is_empty());
+
+        // Returning to Off, then changing links/speeds, config, offline, refused each return true.
+        report_tx.send(report(0, 6_000, vec![link("a", 0)], Config::default())).unwrap();
+        assert!(ui.absorb());
+        report_tx.send(report(0, 7_000, vec![link("a", 1_000_000)], Config::default())).unwrap();
+        assert!(ui.absorb());
+        // Speeds drop back to 0 on the next idle tick (visible speed change).
+        report_tx.send(report(0, 8_000, vec![link("a", 1_000_000)], Config::default())).unwrap();
+        assert!(ui.absorb());
+        // Now stable idle again -> false.
+        report_tx.send(report(0, 9_000, vec![link("a", 1_000_000)], Config::default())).unwrap();
+        assert!(!ui.absorb());
+
+        // Config change -> true.
+        let mut cfg = Config::default();
+        cfg.steer_quic = !cfg.steer_quic;
+        report_tx.send(report(0, 10_000, vec![link("a", 1_000_000)], cfg)).unwrap();
+        assert!(ui.absorb());
+
+        // Offline transition -> true; repeated offline -> false.
+        report_tx.send(Report { seen: 0, result: Err(crate::client::NOT_RUNNING.into()) }).unwrap();
+        assert!(ui.absorb());
+        report_tx.send(Report { seen: 0, result: Err(crate::client::NOT_RUNNING.into()) }).unwrap();
+        assert!(!ui.absorb());
+
+        // Refused error -> true; repeated same refused -> false.
+        report_tx.send(Report { seen: 0, result: Err("bad config".into()) }).unwrap();
+        assert!(ui.absorb());
+        report_tx.send(Report { seen: 0, result: Err("bad config".into()) }).unwrap();
+        assert!(!ui.absorb());
+
+        // AppNews: open_now, log, local return true on change and false on duplicate.
+        news_tx.send(AppNews::OpenNow(vec!["c:\\app.exe".into()])).unwrap();
+        assert!(ui.absorb());
+        news_tx.send(AppNews::OpenNow(vec!["c:\\app.exe".into()])).unwrap();
+        assert!(!ui.absorb());
+
+        news_tx.send(AppNews::Log(vec!["line 1".into()])).unwrap();
+        assert!(ui.absorb());
+        news_tx.send(AppNews::Log(vec!["line 1".into()])).unwrap();
+        assert!(!ui.absorb());
+
+        let found = vec![link("eth0", 0).info];
+        news_tx.send(AppNews::Links(found.clone())).unwrap();
+        assert!(ui.absorb());
+        news_tx.send(AppNews::Links(found)).unwrap();
+        assert!(!ui.absorb());
+    }
+
+    #[test]
+    fn poll_should_notify_suppresses_only_idle_no_op_polls() {
+        let s1 = Status { uptime_ms: 1_000, links: vec![link("a", 0)], ..Status::default() };
+        let s2 = Status { uptime_ms: 2_000, links: vec![link("a", 0)], ..Status::default() };
+        let s_on = Status { state: EngineState::On, uptime_ms: 3_000, links: vec![link("a", 0)], ..Status::default() };
+        let s_on2 = Status { state: EngineState::On, uptime_ms: 4_000, links: vec![link("a", 0)], ..Status::default() };
+
+        assert!(poll_should_notify(None, 0, &Ok(s1.clone())));
+        assert!(!poll_should_notify(Some(&(0, Ok(s1.clone()))), 0, &Ok(s2)));
+        assert!(poll_should_notify(Some(&(0, Ok(s1))), 0, &Ok(s_on.clone())));
+        assert!(poll_should_notify(Some(&(0, Ok(s_on))), 0, &Ok(s_on2)));
+        assert!(!poll_should_notify(
+            Some(&(0, Err(crate::client::NOT_RUNNING.into()))),
+            0,
+            &Err(crate::client::NOT_RUNNING.into()),
+        ));
+    }
+
+    #[test]
+    fn watch_interest_gates_each_sweep_by_visibility_page_and_offline_state() {
+        // Hidden in tray disables all sweeps even on Programs/Activity or offline.
+        for page in [Page::Overview, Page::Programs, Page::Settings, Page::Activity] {
+            for offline in [false, true] {
+                let interest = WatchInterest { visible: false, page, offline };
+                assert!(!interest.should_poll_programs());
+                assert!(!interest.should_poll_log());
+                assert!(!interest.should_poll_links());
+                assert!(!interest.any_active());
+            }
+        }
+
+        // Visible on Overview or Settings while online runs zero sweeps.
+        for page in [Page::Overview, Page::Settings] {
+            let online = WatchInterest { visible: true, page, offline: false };
+            assert!(!online.any_active());
+            let offline = WatchInterest { visible: true, page, offline: true };
+            assert!(!offline.should_poll_programs());
+            assert!(!offline.should_poll_log());
+            assert!(offline.should_poll_links());
+            assert!(offline.any_active());
+        }
+
+        // Visible on Programs runs only programs sweep when online.
+        let programs = WatchInterest { visible: true, page: Page::Programs, offline: false };
+        assert!(programs.should_poll_programs());
+        assert!(!programs.should_poll_log());
+        assert!(!programs.should_poll_links());
+
+        // Visible on Activity runs only log sweep when online.
+        let activity = WatchInterest { visible: true, page: Page::Activity, offline: false };
+        assert!(!activity.should_poll_programs());
+        assert!(activity.should_poll_log());
+        assert!(!activity.should_poll_links());
+    }
+
+    #[test]
+    fn page_visibility_offline_and_listed_path_changes_notify_workers_immediately() {
+        let mut ui = Ui::default();
+        let (change_tx, change_rx) = mpsc::channel();
+        let (watch_tx, watch_rx) = mpsc::channel();
+        ui.changes = Some(change_tx);
+        ui.watch = Some(watch_tx);
+
+        ui.set_page(Page::Programs);
+        assert!(matches!(
+            watch_rx.try_recv().unwrap(),
+            WatchEvent::Interest(WatchInterest { visible: true, page: Page::Programs, offline: false })
+        ));
+
+        ui.set_visible(false);
+        assert!(matches!(change_rx.try_recv().unwrap(), ServiceCommand::SetVisible(false)));
+        assert!(matches!(
+            watch_rx.try_recv().unwrap(),
+            WatchEvent::Interest(WatchInterest { visible: false, page: Page::Programs, offline: false })
+        ));
+
+        ui.set_visible(true);
+        assert!(matches!(change_rx.try_recv().unwrap(), ServiceCommand::SetVisible(true)));
+        assert!(matches!(
+            watch_rx.try_recv().unwrap(),
+            WatchEvent::Interest(WatchInterest { visible: true, page: Page::Programs, offline: false })
+        ));
+
+        // Transitioning offline wakes watch_programs immediately.
+        assert!(ui.take(Report { seen: 0, result: Err(crate::client::NOT_RUNNING.into()) }));
+        assert!(matches!(
+            watch_rx.try_recv().unwrap(),
+            WatchEvent::Interest(WatchInterest { visible: true, page: Page::Programs, offline: true })
+        ));
+
+        // Changing listed_paths wakes watch_programs; non-path changes do not.
+        ui.config.enabled = true;
+        ui.send();
+        assert!(matches!(change_rx.try_recv().unwrap(), ServiceCommand::Apply(1, _)));
+        assert!(watch_rx.try_recv().is_err());
+
+        ui.add_program(r"C:\Tools\fetch.exe");
+        assert!(matches!(change_rx.try_recv().unwrap(), ServiceCommand::Apply(2, _)));
+        assert!(matches!(watch_rx.try_recv().unwrap(), WatchEvent::Wanted(paths) if paths == [r"C:\Tools\fetch.exe"]));
+
+        // Tray toggle emits ToggleEnabled command.
+        ui.toggle_combining();
+        assert!(matches!(change_rx.try_recv().unwrap(), ServiceCommand::ToggleEnabled(3)));
     }
 }

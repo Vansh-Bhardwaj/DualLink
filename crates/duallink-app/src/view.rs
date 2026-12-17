@@ -323,7 +323,7 @@ fn nav_item(s: &Ui, t: &Theme, page: Page, compact: bool) -> El {
         .role("tab")
         .label(page_name(page))
         .checked(here)
-        .on_press(move |s: &mut Ui| s.page = page)
+        .on_press(move |s: &mut Ui| s.set_page(page))
         .child(el().key("icon").size(16.0, 16.0).shape(page_icon(page, color)).a11y_hidden());
     if compact {
         item = item.w(40.0).justify_center().help(page_name(page));
@@ -420,7 +420,7 @@ fn link_row(s: &Ui, t: &Theme, link: &LinkStatus, index: usize) -> El {
         .on_press(move |s: &mut Ui| {
             let showing = s.page == Page::Overview && s.expanded.as_deref() == Some(id.as_str());
             s.expanded = if showing { None } else { Some(id.clone()) };
-            s.page = Page::Overview;
+            s.set_page(Page::Overview);
         })
         .child(el().key("colour").size(8.0, 8.0).radius(4.0).fill(color).shadow(0.0, 6.0, color.alpha(0.5)).a11y_hidden())
         .child(

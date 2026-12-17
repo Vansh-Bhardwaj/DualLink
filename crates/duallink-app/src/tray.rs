@@ -20,10 +20,10 @@ pub fn install(app: AppHandle<Ui>) -> Option<TrayIcon> {
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         if event.id == open_id {
             on_menu.open();
+            on_menu.update(|s: &mut Ui, _| s.set_visible(true));
         } else if event.id == toggle_id {
             on_menu.update(|s: &mut Ui, _| {
-                s.config.enabled = !s.config.enabled;
-                s.send();
+                s.toggle_combining();
             });
         } else if event.id == quit_id {
             on_menu.quit();
@@ -32,6 +32,7 @@ pub fn install(app: AppHandle<Ui>) -> Option<TrayIcon> {
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
         if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
             app.open();
+            app.update(|s: &mut Ui, _| s.set_visible(true));
         }
     }));
 
