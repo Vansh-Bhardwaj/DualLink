@@ -20,3 +20,7 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+
+[[bench]]
+name = "nat_batch"
+harness = false
