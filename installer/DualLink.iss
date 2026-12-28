@@ -55,6 +55,9 @@ Type: files; Name: "{app}\DualLink.Watchdog.exe"
 Type: files; Name: "{app}\DualLink.spdx.json"
 Type: filesandordirs; Name: "{commonappdata}\DualLink\Recovery"
 
+[Dirs]
+Name: "{commonappdata}\DualLink"; Permissions: admins-full system-full users-readexec
+
 [Files]
 Source: "{#PayloadDir}\DualLink.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\DualLinkService.exe"; DestDir: "{app}"; Flags: ignoreversion
