@@ -161,6 +161,8 @@ fn install() -> Result<(), String> {
     });
     let _ = service.set_failure_actions_on_non_crash_failures(true);
     allow_through_firewall()?;
+    store::ensure_hardened_folder()
+        .map_err(|e| format!("The DualLink data folder could not be secured: {e}"))?;
     if service.query_status().map_err(|e| e.to_string())?.current_state == ServiceState::Stopped {
         service.start::<&str>(&[]).map_err(|e| format!("The service could not be started: {e}"))?;
     }
